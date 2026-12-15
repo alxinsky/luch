@@ -17,12 +17,20 @@ pub enum TokenKind {
     KwBool,
     KwString,
     KwVoid,
+    KwStruct,
+    KwEnum,
+    KwSwitch,
+    KwCase,
+    KwDefault,
+    KwIs,
     LParen,
     RParen,
     LBrace,
     RBrace,
     Comma,
     Semicolon,
+    Dot,
+    Colon,
     Plus,
     Minus,
     Star,
@@ -101,7 +109,7 @@ impl<'a> Lexer<'a> {
             };
 
             match ch {
-                '(' | ')' | '{' | '}' | ',' | ';' | '+' | '-' | '*' | '/' | '%' => {
+                '(' | ')' | '{' | '}' | ',' | ';' | '.' | ':' | '+' | '-' | '*' | '/' | '%' => {
                     self.bump();
                     let kind = match ch {
                         '(' => TokenKind::LParen,
@@ -110,6 +118,8 @@ impl<'a> Lexer<'a> {
                         '}' => TokenKind::RBrace,
                         ',' => TokenKind::Comma,
                         ';' => TokenKind::Semicolon,
+                        '.' => TokenKind::Dot,
+                        ':' => TokenKind::Colon,
                         '+' => TokenKind::Plus,
                         '-' => TokenKind::Minus,
                         '*' => TokenKind::Star,
@@ -250,6 +260,12 @@ impl<'a> Lexer<'a> {
             "bool" => TokenKind::KwBool,
             "string" => TokenKind::KwString,
             "void" => TokenKind::KwVoid,
+            "struct" => TokenKind::KwStruct,
+            "enum" => TokenKind::KwEnum,
+            "switch" => TokenKind::KwSwitch,
+            "case" => TokenKind::KwCase,
+            "default" => TokenKind::KwDefault,
+            "is" => TokenKind::KwIs,
             _ => TokenKind::Ident(text.to_string()),
         };
         self.push(kind, start);
@@ -521,6 +537,24 @@ mod tests {
         assert!(lex("1 & 2").is_err());
         assert!(lex("1 | 2").is_err());
         assert!(lex("\"line\nbreak\"").is_err());
+    }
+
+    #[test]
+    fn lexes_m1_keywords_and_punctuation() {
+        assert_eq!(
+            kinds("struct enum switch case default is . :"),
+            vec![
+                TokenKind::KwStruct,
+                TokenKind::KwEnum,
+                TokenKind::KwSwitch,
+                TokenKind::KwCase,
+                TokenKind::KwDefault,
+                TokenKind::KwIs,
+                TokenKind::Dot,
+                TokenKind::Colon,
+                TokenKind::Eof,
+            ]
+        );
     }
 
     #[test]

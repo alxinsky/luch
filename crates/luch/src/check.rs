@@ -31,7 +31,7 @@ enum VarKind {
     Param,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct VarInfo {
     ty: Type,
     kind: VarKind,
@@ -57,8 +57,8 @@ impl Checker {
             self.functions.insert(
                 f.name.clone(),
                 FnSig {
-                    params: f.params.iter().map(|p| p.ty).collect(),
-                    ret: f.ret,
+                    params: f.params.iter().map(|p| p.ty.clone()).collect(),
+                    ret: f.ret.clone(),
                 },
             );
         }
@@ -83,7 +83,7 @@ impl Checker {
                 scope.insert(
                     p.name.clone(),
                     VarInfo {
-                        ty: p.ty,
+                        ty: p.ty.clone(),
                         kind: VarKind::Param,
                     },
                 );
@@ -134,6 +134,7 @@ impl Checker {
                 name,
                 init,
                 span,
+                ..
             } => {
                 let init_ty = self.check_expr(init, scopes, f);
                 if *ty == Type::Void {
@@ -142,7 +143,7 @@ impl Checker {
                     if t != *ty {
                         self.push_error(
                             *span,
-                            format!("cannot initialize {} with {}", type_name(*ty), type_name(t)),
+                            format!("cannot initialize {} with {}", type_name(ty), type_name(&t)),
                         );
                     }
                 }
@@ -155,10 +156,25 @@ impl Checker {
                     } else {
                         VarKind::Mutable
                     };
-                    scope.insert(name.clone(), VarInfo { ty: *ty, kind });
+                    scope.insert(
+                        name.clone(),
+                        VarInfo {
+                            ty: ty.clone(),
+                            kind,
+                        },
+                    );
                 }
             }
-            Stmt::Assign { name, value, span } => {
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                if !target.fields.is_empty() {
+                    self.push_error(*span, "field assignment is not implemented yet");
+                    return;
+                }
+                let name = &target.root;
                 let value_ty = self.check_expr(value, scopes, f);
                 match lookup_var(scopes, name) {
                     None => {
@@ -180,8 +196,8 @@ impl Checker {
                                         *span,
                                         format!(
                                             "cannot assign {} to {}",
-                                            type_name(t),
-                                            type_name(info.ty)
+                                            type_name(&t),
+                                            type_name(&info.ty)
                                         ),
                                     );
                                 }
@@ -200,7 +216,7 @@ impl Checker {
                                 format!(
                                     "function '{}' returns void, found {}",
                                     f.name,
-                                    type_name(t)
+                                    type_name(&t)
                                 ),
                             );
                         } else if t != f.ret {
@@ -209,8 +225,8 @@ impl Checker {
                                 format!(
                                     "function '{}' returns {}, found {}",
                                     f.name,
-                                    type_name(f.ret),
-                                    type_name(t)
+                                    type_name(&f.ret),
+                                    type_name(&t)
                                 ),
                             );
                         }
@@ -232,11 +248,14 @@ impl Checker {
                     if t != Type::Bool {
                         self.push_error(
                             expr_span(cond),
-                            format!("while condition must be bool, found {}", type_name(t)),
+                            format!("while condition must be bool, found {}", type_name(&t)),
                         );
                     }
                 }
                 self.check_block(body, scopes, f);
+            }
+            Stmt::Switch { span, .. } => {
+                self.push_error(*span, "switch is not implemented yet");
             }
             Stmt::Block(block) => self.check_block(block, scopes, f),
             Stmt::Expr(expr) => {
@@ -258,13 +277,20 @@ impl Checker {
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
     ) {
-        let ty = self.check_expr(&ifstmt.cond, scopes, f);
-        if let Some(t) = ty {
-            if t != Type::Bool {
-                self.push_error(
-                    expr_span(&ifstmt.cond),
-                    format!("if condition must be bool, found {}", type_name(t)),
-                );
+        match &ifstmt.cond {
+            IfCond::Expr(cond) => {
+                let ty = self.check_expr(cond, scopes, f);
+                if let Some(t) = ty {
+                    if t != Type::Bool {
+                        self.push_error(
+                            expr_span(cond),
+                            format!("if condition must be bool, found {}", type_name(&t)),
+                        );
+                    }
+                }
+            }
+            IfCond::Is { span, .. } => {
+                self.push_error(*span, "if-is is not implemented yet");
             }
         }
         self.check_block(&ifstmt.then_block, scopes, f);
@@ -301,7 +327,7 @@ impl Checker {
                         } else {
                             self.push_error(
                                 *span,
-                                format!("operator '-' expects int, found {}", type_name(t)),
+                                format!("operator '-' expects int, found {}", type_name(&t)),
                             );
                             None
                         }
@@ -312,7 +338,7 @@ impl Checker {
                         } else {
                             self.push_error(
                                 *span,
-                                format!("operator '!' expects bool, found {}", type_name(t)),
+                                format!("operator '!' expects bool, found {}", type_name(&t)),
                             );
                             None
                         }
@@ -336,8 +362,8 @@ impl Checker {
                         format!(
                             "cannot apply '{}' to {} and {}",
                             binary_symbol(*op),
-                            type_name(lt),
-                            type_name(rt)
+                            type_name(&lt),
+                            type_name(&rt)
                         ),
                     );
                     None
@@ -377,9 +403,24 @@ impl Checker {
                     }
                 }
             }
+            Expr::Field { span, .. } => {
+                self.push_error(*span, "field access is not implemented yet");
+                None
+            }
+            Expr::QualifiedCall { span, args, .. } => {
+                self.push_error(*span, "qualified variant call is not implemented yet");
+                for arg in args {
+                    let _ = self.check_expr(arg, scopes, f);
+                }
+                None
+            }
+            Expr::StructLiteral { span, .. } => {
+                self.push_error(*span, "struct literal is not implemented yet");
+                None
+            }
             Expr::Call { name, args, span } => {
                 let (expected_params, ret) = if let Some(sig) = self.functions.get(name) {
-                    (sig.params.clone(), sig.ret)
+                    (sig.params.clone(), sig.ret.clone())
                 } else if let Some(b) = builtins::lookup(name) {
                     (b.params.to_vec(), b.ret)
                 } else {
@@ -418,8 +459,8 @@ impl Checker {
                                         "argument {} of '{}' expects {}, found {}",
                                         i + 1,
                                         name,
-                                        type_name(*expected),
-                                        type_name(*actual)
+                                        type_name(expected),
+                                        type_name(actual)
                                     ),
                                 );
                             }
@@ -436,7 +477,7 @@ fn lookup_var(scopes: &[HashMap<String, VarInfo>], name: &str) -> Option<VarInfo
     scopes
         .iter()
         .rev()
-        .find_map(|scope| scope.get(name).copied())
+        .find_map(|scope| scope.get(name).cloned())
 }
 
 fn expr_span(expr: &Expr) -> Span {
@@ -447,17 +488,15 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::Ident(_, span)
         | Expr::Unary { span, .. }
         | Expr::Binary { span, .. }
-        | Expr::Call { span, .. } => *span,
+        | Expr::Call { span, .. }
+        | Expr::Field { span, .. }
+        | Expr::QualifiedCall { span, .. }
+        | Expr::StructLiteral { span, .. } => *span,
     }
 }
 
-fn type_name(ty: Type) -> &'static str {
-    match ty {
-        Type::Int => "int",
-        Type::Bool => "bool",
-        Type::String => "string",
-        Type::Void => "void",
-    }
+fn type_name(ty: &Type) -> String {
+    ty.to_string()
 }
 
 fn binary_symbol(op: BinaryOp) -> &'static str {
@@ -487,6 +526,7 @@ fn stmt_returns(stmt: &Stmt) -> bool {
         Stmt::Return { .. } => true,
         Stmt::If(ifstmt) => if_returns(ifstmt),
         Stmt::Block(block) => block_returns(block),
+        Stmt::Switch { .. } => false,
         _ => false,
     }
 }

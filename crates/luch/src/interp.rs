@@ -168,7 +168,18 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(Flow::Normal)
             }
-            Stmt::Assign { name, value, span } => {
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                if !target.fields.is_empty() {
+                    return Err(runtime_error(
+                        *span,
+                        "field assignment is not implemented yet",
+                    ));
+                }
+                let name = &target.root;
                 let new_value = self.eval_expr(value, scopes)?;
                 if let Some(scope) = scopes
                     .iter_mut()
@@ -206,6 +217,7 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(Flow::Normal)
             }
+            Stmt::Switch { span, .. } => Err(runtime_error(*span, "switch is not implemented yet")),
             Stmt::Block(block) => self.exec_block(block, scopes),
             Stmt::Expr(expr) => {
                 self.eval_expr(expr, scopes)?;
@@ -219,10 +231,17 @@ impl<'a> Interpreter<'a> {
         ifstmt: &IfStmt,
         scopes: &mut Vec<HashMap<String, Value>>,
     ) -> Result<Flow, Diagnostic> {
-        let cond_value = self.eval_expr(&ifstmt.cond, scopes)?;
-        let truthy = match cond_value {
-            Value::Bool(b) => b,
-            _ => return Err(internal_error(ifstmt.span)),
+        let truthy = match &ifstmt.cond {
+            IfCond::Expr(cond) => {
+                let cond_value = self.eval_expr(cond, scopes)?;
+                match cond_value {
+                    Value::Bool(b) => b,
+                    _ => return Err(internal_error(ifstmt.span)),
+                }
+            }
+            IfCond::Is { span, .. } => {
+                return Err(runtime_error(*span, "if-is is not implemented yet"));
+            }
         };
         if truthy {
             self.exec_block(&ifstmt.then_block, scopes)
@@ -351,6 +370,9 @@ impl<'a> Interpreter<'a> {
                     BinaryOp::And | BinaryOp::Or => Err(internal_error(*span)),
                 }
             }
+            Expr::Field { span, .. }
+            | Expr::QualifiedCall { span, .. }
+            | Expr::StructLiteral { span, .. } => Err(runtime_error(*span, "not implemented yet")),
             Expr::Call { name, args, span } => {
                 let mut values = Vec::with_capacity(args.len());
                 for arg in args {

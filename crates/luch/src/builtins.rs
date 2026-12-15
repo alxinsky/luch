@@ -8,7 +8,7 @@ pub enum Builtin {
     Println,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct BuiltinSig {
     pub builtin: Builtin,
     pub params: &'static [Type],
