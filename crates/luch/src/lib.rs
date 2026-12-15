@@ -27,6 +27,8 @@ pub fn check_source(src: &str) -> Result<Program, Vec<Diagnostic>> {
 }
 
 pub fn run_source(src: &str) -> Result<RunResult, Vec<Diagnostic>> {
-    let program = check_source(src)?;
-    interp::run(&program).map_err(|d| vec![d])
+    let program = parse_source(src).map_err(|d| vec![d])?;
+    let program = prelude::merge(program);
+    let info = check::check_with_info(&program)?;
+    interp::run_with_info(&program, &info).map_err(|d| vec![d])
 }
