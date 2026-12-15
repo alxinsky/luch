@@ -111,6 +111,12 @@ struct InterfaceInfo {
     methods: Vec<InterfaceMethod>,
 }
 
+#[derive(Clone, Debug)]
+enum SatisfyFailure {
+    MissingFunction(String),
+    WrongSignature(String),
+}
+
 struct Checker {
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
@@ -512,6 +518,9 @@ impl Checker {
                         valid = false;
                     }
                 }
+                if valid && args.len() == arity && !allow_self {
+                    self.validate_type_arg_bounds(name, args, span);
+                }
                 valid
             }
             _ => true,
@@ -769,59 +778,317 @@ impl Checker {
     }
 
     fn resolve_infer(&self, ty: &Type) -> Type {
-        match ty {
-            Type::Infer(id) => {
-                if let Some(bound) = self.infer_subst.get(id) {
-                    if bound != ty {
-                        return self.resolve_infer(bound);
-                    }
-                }
-                ty.clone()
-            }
-            Type::Generic { name, args } => Type::Generic {
-                name: name.clone(),
-                args: args.iter().map(|a| self.resolve_infer(a)).collect(),
-            },
-            _ => ty.clone(),
-        }
+        resolve_infer_with(ty, &self.infer_subst)
     }
 
     fn has_infer(&self, ty: &Type) -> bool {
-        match ty {
-            Type::Infer(_) => true,
-            Type::Generic { args, .. } => args.iter().any(|a| self.has_infer(a)),
-            _ => false,
-        }
+        has_infer_type(ty)
     }
 
     fn unify_types(&mut self, template: &Type, actual: &Type) -> bool {
-        let t = self.resolve_infer(template);
-        let a = self.resolve_infer(actual);
-        match (&t, &a) {
-            (Type::Infer(id), Type::Infer(j)) if id == j => true,
-            (Type::Infer(id), _) => {
-                self.infer_subst.insert(*id, a);
-                true
-            }
-            (_, Type::Infer(id)) => {
-                self.infer_subst.insert(*id, t);
-                true
-            }
-            (Type::Generic { name: n1, args: a1 }, Type::Generic { name: n2, args: a2 })
-                if n1 == n2 && a1.len() == a2.len() =>
-            {
-                a1.iter()
-                    .zip(a2.iter())
-                    .all(|(x, y)| self.unify_types(x, y))
-            }
-            (Type::Named(n1), Type::Named(n2)) => n1 == n2,
-            (Type::Int, Type::Int)
-            | (Type::Bool, Type::Bool)
-            | (Type::String, Type::String)
-            | (Type::Void, Type::Void)
-            | (Type::SelfType, Type::SelfType) => true,
-            _ => false,
+        unify_types_with(template, actual, &mut self.infer_subst)
+    }
+
+    fn satisfies_interface_silent(
+        &mut self,
+        ty: &Type,
+        interface: &str,
+        depth: usize,
+    ) -> Result<(), SatisfyFailure> {
+        let Some(info) = self.interfaces.get(interface).cloned() else {
+            return Err(SatisfyFailure::MissingFunction(interface.to_string()));
+        };
+        let first_method = info
+            .methods
+            .first()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| interface.to_string());
+        if depth > 32 {
+            return Err(SatisfyFailure::WrongSignature(first_method));
         }
+        if let Type::Named(name) = ty {
+            if let Some(param) = self.type_env.params.get(name) {
+                if param.bounds.iter().any(|b| b == interface) {
+                    return Ok(());
+                }
+                return Err(SatisfyFailure::MissingFunction(first_method));
+            }
+        }
+        let builtin_ok = match (ty, interface) {
+            (Type::Int | Type::Bool | Type::String, "Equatable") => true,
+            (Type::Int, "Ordered") => true,
+            (Type::Int, "Add" | "Sub" | "Mul" | "Div" | "Rem") => true,
+            _ => false,
+        };
+        if builtin_ok {
+            return Ok(());
+        }
+        if matches!(ty, Type::Int | Type::Bool | Type::String) {
+            return Err(SatisfyFailure::MissingFunction(first_method));
+        }
+        for method in &info.methods {
+            let Some(cand) = self.functions.get(&method.name).cloned() else {
+                return Err(SatisfyFailure::MissingFunction(method.name.clone()));
+            };
+            if cand.params.len() != method.params.len() {
+                return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+            }
+            let conventions_match = cand
+                .params
+                .iter()
+                .zip(method.params.iter())
+                .all(|(c, m)| c.convention == m.convention);
+            if !conventions_match {
+                return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+            }
+            let expected_params: Vec<Type> = method
+                .params
+                .iter()
+                .map(|p| subst_self(&p.ty, ty))
+                .collect();
+            let expected_ret = subst_self(&method.ret, ty);
+            if cand.type_params.is_empty() {
+                let params_match = cand
+                    .params
+                    .iter()
+                    .zip(expected_params.iter())
+                    .all(|(p, e)| p.ty == *e);
+                if !params_match || cand.ret != expected_ret {
+                    return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+                }
+            } else {
+                let mut subst = HashMap::new();
+                let mut map = HashMap::new();
+                for p in &cand.type_params {
+                    let inf = self.fresh_infer();
+                    if let Type::Infer(id) = inf {
+                        subst.insert(id, inf.clone());
+                    }
+                    map.insert(p.name.clone(), inf);
+                }
+                let inst_params: Vec<Type> = cand
+                    .params
+                    .iter()
+                    .map(|p| subst_type(&p.ty, &map))
+                    .collect();
+                let inst_ret = subst_type(&cand.ret, &map);
+                let mut matched = inst_params.len() == expected_params.len();
+                if matched {
+                    for (p, e) in inst_params.iter().zip(expected_params.iter()) {
+                        if !unify_types_with(p, e, &mut subst) {
+                            matched = false;
+                            break;
+                        }
+                    }
+                }
+                if matched && !unify_types_with(&inst_ret, &expected_ret, &mut subst) {
+                    matched = false;
+                }
+                if !matched {
+                    return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+                }
+                let resolved_args: Vec<Type> = cand
+                    .type_params
+                    .iter()
+                    .map(|p| {
+                        let tmpl = map.get(&p.name).cloned().unwrap_or(Type::Void);
+                        resolve_infer_with(&tmpl, &subst)
+                    })
+                    .collect();
+                if resolved_args.iter().any(has_infer_type) {
+                    return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+                }
+                if !self.satisfies_bounds_silent(&cand.type_params, &resolved_args, depth + 1) {
+                    return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn satisfies_bounds_silent(
+        &mut self,
+        params: &[TypeParamDecl],
+        args: &[Type],
+        depth: usize,
+    ) -> bool {
+        if params.len() != args.len() {
+            return false;
+        }
+        for (p, arg) in params.iter().zip(args.iter()) {
+            for bound in &p.bounds {
+                if bound.name == "Copyable" {
+                    if !self.is_copyable(arg) {
+                        return false;
+                    }
+                } else if self
+                    .satisfies_interface_silent(arg, &bound.name, depth + 1)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn satisfy_failure_message(
+        &self,
+        ty: &Type,
+        interface: &str,
+        failure: &SatisfyFailure,
+    ) -> String {
+        match failure {
+            SatisfyFailure::MissingFunction(method) => format!(
+                "type '{}' does not satisfy interface '{}': no matching function '{}'",
+                ty, interface, method
+            ),
+            SatisfyFailure::WrongSignature(method) => format!(
+                "type '{}' does not satisfy interface '{}': function '{}' has the wrong signature",
+                ty, interface, method
+            ),
+        }
+    }
+
+    fn check_operator_interface(&mut self, op: BinaryOp, lt: &Type, rt: &Type, span: Span) -> bool {
+        let Some((interface, _method)) = operator_interface(op) else {
+            return false;
+        };
+        if let Type::Named(name) = lt {
+            if let Some(info) = self.type_env.params.get(name) {
+                if info.bounds.iter().any(|b| b == interface) {
+                    return true;
+                }
+                self.push_error(
+                    span,
+                    format!(
+                        "operator '{}' on {} requires '{}: {}'",
+                        binary_symbol(op),
+                        lt,
+                        lt,
+                        interface
+                    ),
+                );
+                return false;
+            }
+        }
+        match self.satisfies_interface_silent(lt, interface, 0) {
+            Ok(()) => true,
+            Err(SatisfyFailure::MissingFunction(_)) => {
+                self.push_error(
+                    span,
+                    format!("cannot apply '{}' to {} and {}", binary_symbol(op), lt, rt),
+                );
+                false
+            }
+            Err(failure @ SatisfyFailure::WrongSignature(_)) => {
+                let message = self.satisfy_failure_message(lt, interface, &failure);
+                self.push_error(
+                    span,
+                    format!(
+                        "cannot apply '{}' to {} and {}: {}",
+                        binary_symbol(op),
+                        lt,
+                        rt,
+                        message
+                    ),
+                );
+                false
+            }
+        }
+    }
+
+    fn validate_type_arg_bounds(&mut self, decl_name: &str, args: &[Type], span: Span) {
+        let params = self
+            .structs
+            .get(decl_name)
+            .map(|s| s.type_params.clone())
+            .or_else(|| self.enums.get(decl_name).map(|e| e.type_params.clone()));
+        let Some(params) = params else {
+            return;
+        };
+        if params.len() != args.len() {
+            return;
+        }
+        for (p, arg) in params.iter().zip(args.iter()) {
+            for bound in &p.bounds {
+                if bound.name == "Copyable" {
+                    if !self.is_copyable(arg) {
+                        self.push_error(
+                            span,
+                            format!("type '{}' does not satisfy constraint 'Copyable'", arg),
+                        );
+                    }
+                } else if let Err(failure) = self.satisfies_interface_silent(arg, &bound.name, 0) {
+                    let message = self.satisfy_failure_message(arg, &bound.name, &failure);
+                    self.push_error(span, message);
+                }
+            }
+        }
+    }
+
+    fn constrained_method_sig(
+        &mut self,
+        receiver_ty: &Type,
+        method: &str,
+        span: Span,
+    ) -> Option<FnSig> {
+        let Type::Named(param_name) = receiver_ty else {
+            return None;
+        };
+        let info = self.type_env.params.get(param_name)?.clone();
+        let self_ty = Type::Named(param_name.clone());
+        let mut found = Vec::new();
+        for bound in &info.bounds {
+            if bound == "Copyable" {
+                continue;
+            }
+            if let Some(interface) = self.interfaces.get(bound) {
+                if let Some(m) = interface.methods.iter().find(|m| m.name == method) {
+                    let params: Vec<ParamSig> = m
+                        .params
+                        .iter()
+                        .map(|p| ParamSig {
+                            ty: subst_self(&p.ty, &self_ty),
+                            convention: p.convention,
+                        })
+                        .collect();
+                    let ret = subst_self(&m.ret, &self_ty);
+                    found.push((
+                        bound.clone(),
+                        FnSig {
+                            type_params: Vec::new(),
+                            params,
+                            ret,
+                        },
+                    ));
+                }
+            }
+        }
+        if found.is_empty() {
+            return None;
+        }
+        let first = &found[0].1;
+        for (_, other) in found.iter().skip(1) {
+            let same = other.ret == first.ret
+                && other.params.len() == first.params.len()
+                && other
+                    .params
+                    .iter()
+                    .zip(first.params.iter())
+                    .all(|(a, b)| a.ty == b.ty && a.convention == b.convention);
+            if !same {
+                self.push_error(
+                    span,
+                    format!(
+                        "ambiguous interface method '{}' on type parameter '{}'",
+                        method, param_name
+                    ),
+                );
+                break;
+            }
+        }
+        Some(first.clone())
     }
 
     fn subst_map_for(&self, params: &[TypeParamDecl], args: &[Type]) -> HashMap<String, Type> {
@@ -2147,6 +2414,8 @@ impl Checker {
                     return None;
                 };
                 let is_int = lt == Type::Int && rt == Type::Int;
+                let any_primitive = matches!(&lt, Type::Int | Type::Bool | Type::String)
+                    || matches!(&rt, Type::Int | Type::Bool | Type::String);
                 let bad = |this: &mut Self| {
                     this.push_error(
                         *span,
@@ -2162,22 +2431,34 @@ impl Checker {
                     | BinaryOp::Rem => {
                         if is_int {
                             Some(Type::Int)
-                        } else {
+                        } else if any_primitive || lt != rt {
                             bad(self)
+                        } else if self.check_operator_interface(*op, &lt, &rt, *span) {
+                            Some(lt)
+                        } else {
+                            None
                         }
                     }
                     BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                         if is_int {
                             Some(Type::Bool)
-                        } else {
+                        } else if any_primitive || lt != rt {
                             bad(self)
+                        } else if self.check_operator_interface(*op, &lt, &rt, *span) {
+                            Some(Type::Bool)
+                        } else {
+                            None
                         }
                     }
                     BinaryOp::Eq | BinaryOp::Ne => {
                         if lt == rt && matches!(&lt, Type::Int | Type::Bool | Type::String) {
                             Some(Type::Bool)
-                        } else {
+                        } else if lt != rt || any_primitive {
                             bad(self)
+                        } else if self.check_operator_interface(*op, &lt, &rt, *span) {
+                            Some(Type::Bool)
+                        } else {
+                            None
                         }
                     }
                     BinaryOp::And | BinaryOp::Or => {
@@ -2296,6 +2577,7 @@ impl Checker {
                         *variant_span,
                         args,
                         *span,
+                        expected,
                         scopes,
                         state,
                     );
@@ -2318,7 +2600,16 @@ impl Checker {
                 method_span,
                 args,
                 span,
-            } => self.check_method_call(receiver, method, *method_span, args, *span, scopes, state),
+            } => self.check_method_call(
+                receiver,
+                method,
+                *method_span,
+                args,
+                *span,
+                expected,
+                scopes,
+                state,
+            ),
             Expr::Call { name, args, span } => {
                 if let Some(exp) = expected {
                     if let Some((enum_name, _, info)) = self.enum_parts(exp) {
@@ -2336,9 +2627,21 @@ impl Checker {
                         }
                     }
                 }
+                if let Some(first_arg) = args.first() {
+                    if let Some((_, first_info)) = self.place_of_expr(first_arg, None, scopes) {
+                        if let Some(sig) = self.constrained_method_sig(&first_info.ty, name, *span)
+                        {
+                            let arg_refs: Vec<&Expr> = args.iter().collect();
+                            return self.check_user_call(
+                                name, &sig, &arg_refs, *span, expected, scopes, state,
+                            );
+                        }
+                    }
+                }
                 if let Some(sig) = self.functions.get(name).cloned() {
                     let arg_refs: Vec<&Expr> = args.iter().collect();
-                    return self.check_user_call(name, &sig, &arg_refs, *span, scopes, state);
+                    return self
+                        .check_user_call(name, &sig, &arg_refs, *span, expected, scopes, state);
                 }
                 if let Some(b) = builtins::lookup(name) {
                     return self.check_builtin_call(name, &b, args, *span, scopes, state);
@@ -2673,14 +2976,24 @@ impl Checker {
         method_span: Span,
         args: &[Expr],
         span: Span,
+        expected: Option<&Type>,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         state: &mut MoveState,
     ) -> Option<Type> {
+        if let Some((_, recv_info)) = self.place_of_expr(receiver, None, scopes) {
+            if let Some(sig) = self.constrained_method_sig(&recv_info.ty, method, method_span) {
+                let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+                arg_refs.push(receiver);
+                arg_refs.extend(args.iter());
+                return self
+                    .check_user_call(method, &sig, &arg_refs, span, expected, scopes, state);
+            }
+        }
         if let Some(sig) = self.functions.get(method).cloned() {
             let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
             arg_refs.push(receiver);
             arg_refs.extend(args.iter());
-            return self.check_user_call(method, &sig, &arg_refs, span, scopes, state);
+            return self.check_user_call(method, &sig, &arg_refs, span, expected, scopes, state);
         }
         if builtins::lookup(method).is_some() {
             self.push_error(
@@ -2697,15 +3010,267 @@ impl Checker {
         None
     }
 
+    fn check_call_conventions_no_types(
+        &mut self,
+        name: &str,
+        params: &[ParamSig],
+        args: &[&Expr],
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) {
+        let places: Vec<Option<(PlaceKey, VarInfo)>> = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| self.place_of_expr(arg, Some(&params[i].ty), scopes))
+            .collect();
+        let mut conflicted: HashSet<usize> = HashSet::new();
+        for i in 0..args.len() {
+            let Some((pi, _)) = &places[i] else {
+                continue;
+            };
+            for j in 0..i {
+                let Some((pj, _)) = &places[j] else {
+                    continue;
+                };
+                if pi.var == pj.var
+                    && (prefix_of(&pj.path, &pi.path) || prefix_of(&pi.path, &pj.path))
+                    && (params[i].convention != ParamConvention::ReadOnly
+                        || params[j].convention != ParamConvention::ReadOnly)
+                {
+                    let conflict_place = if params[i].convention != ParamConvention::ReadOnly {
+                        pi
+                    } else {
+                        pj
+                    };
+                    self.push_error(
+                        expr_span(args[i]),
+                        format!(
+                            "conflicting arguments for place '{}' in call to '{}'",
+                            conflict_place.display(),
+                            name
+                        ),
+                    );
+                    conflicted.insert(i);
+                    conflicted.insert(j);
+                    break;
+                }
+            }
+        }
+        let mut available_before: Vec<bool> = vec![false; args.len()];
+        let mut delayed_take_moves: Vec<usize> = Vec::new();
+        for i in 0..args.len() {
+            let convention = params[i].convention;
+            available_before[i] = places[i]
+                .as_ref()
+                .map(|(place, _)| self.place_unavailable_label(place, state).is_none())
+                .unwrap_or(false);
+            if convention == ParamConvention::Inout {
+                match &places[i] {
+                    None => self.push_error(
+                        expr_span(args[i]),
+                        format!(
+                            "inout argument {} of '{}' must be a mutable place",
+                            i + 1,
+                            name
+                        ),
+                    ),
+                    Some((place, info)) => match info.kind {
+                        VarKind::Const => self.push_error(
+                            expr_span(args[i]),
+                            format!("cannot pass const variable '{}' as inout", place.root),
+                        ),
+                        VarKind::ReadOnlyParam => self.push_error(
+                            expr_span(args[i]),
+                            format!("cannot pass read-only parameter '{}' as inout", place.root),
+                        ),
+                        VarKind::ReadOnlyBinding => self.push_error(
+                            expr_span(args[i]),
+                            format!("cannot pass read-only binding '{}' as inout", place.root),
+                        ),
+                        VarKind::Mutable | VarKind::InoutParam | VarKind::TakeParam => {}
+                    },
+                }
+            }
+            if convention == ParamConvention::Take {
+                if let Some((place, info)) = &places[i] {
+                    let conflicts_later = (i + 1..args.len()).any(|k| {
+                        places[k].as_ref().is_some_and(|(pk, _)| {
+                            place.var == pk.var
+                                && (prefix_of(&place.path, &pk.path)
+                                    || prefix_of(&pk.path, &place.path))
+                        })
+                    });
+                    if conflicts_later {
+                        delayed_take_moves.push(i);
+                    } else {
+                        self.move_place(place, info.kind, expr_span(args[i]), state);
+                    }
+                }
+            }
+        }
+        for i in delayed_take_moves {
+            if let Some((place, info)) = &places[i] {
+                self.move_place(place, info.kind, expr_span(args[i]), state);
+            }
+        }
+        for i in 0..args.len() {
+            if conflicted.contains(&i) || !available_before[i] {
+                continue;
+            }
+            let convention = params[i].convention;
+            if matches!(
+                convention,
+                ParamConvention::ReadOnly | ParamConvention::Inout
+            ) {
+                if let Some((place, _)) = &places[i] {
+                    if let Some(label) = self.place_unavailable_label(place, state) {
+                        self.push_error(
+                            expr_span(args[i]),
+                            format!("use of moved value '{}'", label),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn validate_call_bounds(&mut self, params: &[TypeParamDecl], args: &[Type], span: Span) {
+        for (p, arg) in params.iter().zip(args.iter()) {
+            for bound in &p.bounds {
+                if bound.name == "Copyable" {
+                    if !self.is_copyable(arg) {
+                        self.push_error(
+                            span,
+                            format!("type '{}' does not satisfy constraint 'Copyable'", arg),
+                        );
+                    }
+                } else if let Err(failure) = self.satisfies_interface_silent(arg, &bound.name, 0) {
+                    let message = self.satisfy_failure_message(arg, &bound.name, &failure);
+                    self.push_error(span, message);
+                }
+            }
+        }
+    }
+
+    fn check_generic_user_call(
+        &mut self,
+        name: &str,
+        sig: &FnSig,
+        args: &[&Expr],
+        span: Span,
+        expected: Option<&Type>,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        if args.len() != sig.params.len() {
+            for arg in args {
+                let _ = self.check_expr(arg, None, scopes, state);
+            }
+            self.push_error(
+                span,
+                format!(
+                    "function '{}' expects {} arguments, got {}",
+                    name,
+                    sig.params.len(),
+                    args.len()
+                ),
+            );
+            return None;
+        }
+        let saved_subst = std::mem::take(&mut self.infer_subst);
+        let infer_args: Vec<Type> = sig.type_params.iter().map(|_| self.fresh_infer()).collect();
+        let map = self.subst_map_for(&sig.type_params, &infer_args);
+        let inst_params: Vec<ParamSig> = sig
+            .params
+            .iter()
+            .map(|p| ParamSig {
+                ty: subst_type(&p.ty, &map),
+                convention: p.convention,
+            })
+            .collect();
+        let inst_ret = subst_type(&sig.ret, &map);
+        if let Some(exp) = expected {
+            let _ = self.unify_types(&inst_ret, exp);
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let expected_param = self.resolve_infer(&inst_params[i].ty);
+            let actual = self.check_expr(arg, Some(&expected_param), scopes, state);
+            if let Some(a) = &actual {
+                if self.has_infer(&expected_param) && !self.unify_types(&expected_param, a) {
+                    self.push_error(
+                        expr_span(arg),
+                        format!(
+                            "argument {} of '{}' expects {}, found {}",
+                            i + 1,
+                            name,
+                            sig.params[i].ty,
+                            a
+                        ),
+                    );
+                }
+                let expected_now = self.resolve_infer(&inst_params[i].ty);
+                if !self.has_infer(&expected_now)
+                    && self.is_known_type(&expected_now)
+                    && *a != expected_now
+                {
+                    self.push_error(
+                        expr_span(arg),
+                        format!(
+                            "argument {} of '{}' expects {}, found {}",
+                            i + 1,
+                            name,
+                            expected_now,
+                            a
+                        ),
+                    );
+                }
+            }
+        }
+        let resolved_args: Vec<Type> = infer_args.iter().map(|a| self.resolve_infer(a)).collect();
+        let mut unresolved = false;
+        for (p, arg) in sig.type_params.iter().zip(resolved_args.iter()) {
+            if self.has_infer(arg) {
+                self.push_error(
+                    span,
+                    format!(
+                        "cannot infer type parameter '{}' in call to '{}'",
+                        p.name, name
+                    ),
+                );
+                unresolved = true;
+            }
+        }
+        if unresolved {
+            self.infer_subst = saved_subst;
+            return None;
+        }
+        self.validate_call_bounds(&sig.type_params, &resolved_args, span);
+        let final_params: Vec<ParamSig> = inst_params
+            .iter()
+            .map(|p| ParamSig {
+                ty: self.resolve_infer(&p.ty),
+                convention: p.convention,
+            })
+            .collect();
+        let final_ret = self.resolve_infer(&inst_ret);
+        self.check_call_conventions_no_types(name, &final_params, args, scopes, state);
+        self.infer_subst = saved_subst;
+        Some(final_ret)
+    }
+
     fn check_user_call(
         &mut self,
         name: &str,
         sig: &FnSig,
         args: &[&Expr],
         span: Span,
+        expected: Option<&Type>,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         state: &mut MoveState,
     ) -> Option<Type> {
+        if !sig.type_params.is_empty() {
+            return self.check_generic_user_call(name, sig, args, span, expected, scopes, state);
+        }
         if args.len() != sig.params.len() {
             for (i, arg) in args.iter().enumerate() {
                 let expected = sig.params.get(i).map(|p| &p.ty);
@@ -2952,6 +3517,75 @@ impl Checker {
     }
 }
 
+fn resolve_infer_with(ty: &Type, subst: &HashMap<u32, Type>) -> Type {
+    resolve_infer_depth(ty, subst, 0)
+}
+
+fn resolve_infer_depth(ty: &Type, subst: &HashMap<u32, Type>, depth: usize) -> Type {
+    if depth > 64 {
+        return ty.clone();
+    }
+    match ty {
+        Type::Infer(id) => {
+            if let Some(bound) = subst.get(id) {
+                resolve_infer_depth(bound, subst, depth + 1)
+            } else {
+                ty.clone()
+            }
+        }
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| resolve_infer_depth(a, subst, depth + 1))
+                .collect(),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn has_infer_type(ty: &Type) -> bool {
+    match ty {
+        Type::Infer(_) => true,
+        Type::Generic { args, .. } => args.iter().any(has_infer_type),
+        _ => false,
+    }
+}
+
+fn unify_types_with(template: &Type, actual: &Type, subst: &mut HashMap<u32, Type>) -> bool {
+    let t = resolve_infer_with(template, subst);
+    let a = resolve_infer_with(actual, subst);
+    match (&t, &a) {
+        (Type::Infer(id), Type::Infer(j)) if id == j => true,
+        (Type::Infer(id), Type::Infer(j)) => {
+            subst.insert(*id, Type::Infer(*j));
+            true
+        }
+        (Type::Infer(id), _) => {
+            subst.insert(*id, a);
+            true
+        }
+        (_, Type::Infer(id)) => {
+            subst.insert(*id, t);
+            true
+        }
+        (Type::Generic { name: n1, args: a1 }, Type::Generic { name: n2, args: a2 })
+            if n1 == n2 && a1.len() == a2.len() =>
+        {
+            a1.iter()
+                .zip(a2.iter())
+                .all(|(x, y)| unify_types_with(x, y, subst))
+        }
+        (Type::Named(n1), Type::Named(n2)) => n1 == n2,
+        (Type::Int, Type::Int)
+        | (Type::Bool, Type::Bool)
+        | (Type::String, Type::String)
+        | (Type::Void, Type::Void)
+        | (Type::SelfType, Type::SelfType) => true,
+        _ => false,
+    }
+}
+
 fn subst_type(ty: &Type, map: &HashMap<String, Type>) -> Type {
     match ty {
         Type::Named(name) => map.get(name).cloned().unwrap_or_else(|| ty.clone()),
@@ -3046,6 +3680,19 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::QualifiedCall { span, .. }
         | Expr::StructLiteral { span, .. }
         | Expr::MethodCall { span, .. } => *span,
+    }
+}
+
+fn operator_interface(op: BinaryOp) -> Option<(&'static str, &'static str)> {
+    match op {
+        BinaryOp::Add => Some(("Add", "add")),
+        BinaryOp::Sub => Some(("Sub", "sub")),
+        BinaryOp::Mul => Some(("Mul", "mul")),
+        BinaryOp::Div => Some(("Div", "div")),
+        BinaryOp::Rem => Some(("Rem", "rem")),
+        BinaryOp::Eq | BinaryOp::Ne => Some(("Equatable", "equal")),
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => Some(("Ordered", "less")),
+        BinaryOp::And | BinaryOp::Or => None,
     }
 }
 
@@ -4238,6 +4885,134 @@ mod tests {
                 12,
                 "cannot copy value of type 'T' without 'Copyable' constraint".to_string()
             )]
+        );
+    }
+
+    #[test]
+    fn checks_m3_generic_calls_and_inference() {
+        ok("struct Point { int x; int y; } bool less(Point a, Point b) { if (a.x != b.x) { return a.x < b.x; } return a.y < b.y; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int f() { print_int(max(3, 7)); Point p = { 1, 2 }; Point q = { 1, 3 }; Point m = max(p, q); int x = max(3, 7); return m.x + x; }");
+        ok("struct Box<T> { T value; } int f() { Box<int> b = Box { value = 1 }; Box c = { value = 2 }; Box d = Box { value = 3 }; Box<Box<int>> n = Box { value = b }; return b.value + c.value + d.value + n.value.value; }");
+        ok("int f() { Option<int> x = Some(3); Option<int> n = None; Option<int> q = Option.Some(4); Result<int, string> r = Ok(1); Result<int, string> e = Error(\"e\"); Result<int, string> qr = Result.Ok(5); return 0; }");
+        ok("T id<T>(take T x) { return x; } int f() { int x = id(3); return x; }");
+        ok("Option<T> none<T: Copyable>() { return None; } int f() { Option<int> x = none(); return 0; }");
+        ok("Option<int> some() { return Option.Some(3); }");
+        assert_eq!(
+            errs("void f<T: Copyable>() {} int main() { f(); return 0; }"),
+            vec!["cannot infer type parameter 'T' in call to 'f'"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } bool less(Point a, Point b) { return a.x < b.x; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int main() { print_int(max(1, true)); return 0; }"),
+            vec!["argument 2 of 'max' expects int, found bool"]
+        );
+        assert_eq!(
+            errs("T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int main() { int x = max(1); return 0; }"),
+            vec!["function 'max' expects 2 arguments, got 1"]
+        );
+        assert_eq!(
+            errs("int f() { return Option.None; }"),
+            vec!["cannot infer type parameter 'T' for type 'Option'"]
+        );
+    }
+
+    #[test]
+    fn checks_m3_constraints_and_structural_witnesses() {
+        let base = "struct Point { int x; } bool less(Point a, Point b) { return a.x < b.x; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } ";
+        ok(&format!(
+            "{}Point f() {{ Point p = {{ 1 }}; Point q = {{ 2 }}; return max(p, q); }}",
+            base
+        ));
+        assert_eq!(
+            errs("struct Point { int x; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int f() { Point p = { 1 }; Point q = { 2 }; Point m = max(p, q); return m.x; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': no matching function 'less'"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } int less(Point a, Point b) { return 0; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int f() { Point p = { 1 }; Point q = { 2 }; Point m = max(p, q); return m.x; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': function 'less' has the wrong signature"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int f() { F a = { 1 }; F b = { 2 }; F m = max(a, b); return m.x; }"),
+            vec![
+                "type 'F' does not satisfy interface 'Ordered': no matching function 'less'",
+                "type 'F' does not satisfy constraint 'Copyable'"
+            ]
+        );
+        ok("struct Point { int x; } bool less(Point a, Point b) { return a.x < b.x; } bool check<T: Ordered>(T a, T b) { return a.less(b); } bool check2<T: Ordered>(T a, T b) { return less(a, b); }");
+        ok("struct Point { int x; } bool equal(Point a, Point b) { return a.x == b.x; } bool same<T: Equatable>(T a, T b) { return a == b; } bool same2<T: Equatable>(T a, T b) { return a.equal(b); }");
+        ok("struct Point { int x; } Point add(Point a, Point b) { return Point { a.x + b.x }; } T sum<T: Add + Copyable>(T a, T b) { return a + b; }");
+        assert_eq!(
+            errs("void bad<T>(T a, T b) { if (a < b) { } }"),
+            vec!["operator '<' on T requires 'T: Ordered'"]
+        );
+        assert_eq!(
+            errs("void bad<T>(T a, T b) { if (a == b) { } }"),
+            vec!["operator '==' on T requires 'T: Equatable'"]
+        );
+        assert_eq!(
+            errs("void bad<T>(T a, T b) { T c = a + b; }"),
+            vec!["operator '+' on T requires 'T: Add'"]
+        );
+        ok("struct Box<T> { T value; } bool less<T: Ordered>(Box<T> a, Box<T> b) { return a.value < b.value; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int f() { Box<int> a = Box { value = 1 }; Box<int> b = Box { value = 2 }; Box<int> m = max(a, b); return m.value; }");
+        ok("T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } T max2<T: Ordered + Copyable>(T a, T b) { return max(a, b); }");
+        assert_eq!(
+            errs("T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } T max2<T: Ordered>(T a, T b) { return max(a, b); }"),
+            vec!["type 'T' does not satisfy constraint 'Copyable'"]
+        );
+        ok("struct Sorted<T: Ordered> { T value; } struct Point { int x; } bool less(Point a, Point b) { return a.x < b.x; } int f() { Sorted<int> a = Sorted { value = 1 }; Sorted<Point> b = Sorted { value = Point { 2 } }; return a.value; }");
+        assert_eq!(
+            errs("struct Sorted<T: Ordered> { T value; } struct Point { int x; } int f() { Sorted<Point> b = Sorted { value = Point { 2 } }; return 0; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': no matching function 'less'"]
+        );
+        assert_eq!(
+            errs("struct Boxed<T: Copyable> { T value; } struct F { int x; } void drop(inout F f) {} int f() { Boxed<F> b = Boxed { value = F { 1 } }; return 0; }"),
+            vec!["type 'F' does not satisfy constraint 'Copyable'"]
+        );
+    }
+
+    #[test]
+    fn checks_m3_operator_overloading() {
+        let point = "struct Point { int x; int y; } bool equal(Point a, Point b) { return a.x == b.x && a.y == b.y; } bool less(Point a, Point b) { if (a.x != b.x) { return a.x < b.x; } return a.y < b.y; } Point add(Point a, Point b) { return Point { a.x + b.x, a.y + b.y }; } Point sub(Point a, Point b) { return Point { a.x - b.x, a.y - b.y }; } Point mul(Point a, Point b) { return Point { a.x * b.x, a.y * b.y }; } Point div(Point a, Point b) { return Point { a.x / b.x, a.y / b.y }; } Point rem(Point a, Point b) { return Point { a.x % b.x, a.y % b.y }; } ";
+        ok(&format!("{}int f(Point p, Point q) {{ bool a = p == q; bool b = p != q; bool c = p < q; bool d = p <= q; bool e = p > q; bool g = p >= q; Point r = p + q; Point s = p - q; Point t = p * q; Point u = p / q; Point v = p % q; return 0; }}", point));
+        assert_eq!(
+            errs("struct Point { int x; } int f(Point p, Point q) { bool b = p == q; return 0; }"),
+            vec!["cannot apply '==' to Point and Point"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } int f(Point p, Point q) { bool b = p < q; return 0; }"),
+            vec!["cannot apply '<' to Point and Point"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } int f(Point p, Point q) { Point r = p + q; return 0; }"),
+            vec!["cannot apply '+' to Point and Point"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } int equal(Point a, Point b) { return 0; } int f(Point p, Point q) { bool b = p == q; return 0; }"),
+            vec!["cannot apply '==' to Point and Point: type 'Point' does not satisfy interface 'Equatable': function 'equal' has the wrong signature"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } bool equal(Point a, Point b) { return a.x == b.x; } int f(Point p) { bool b = p == 1; return 0; }"),
+            vec!["cannot apply '==' to Point and int"]
+        );
+        assert_eq!(
+            errs("int f(string a, string b) { return a < b; }"),
+            vec!["cannot apply '<' to string and string"]
+        );
+    }
+
+    #[test]
+    fn m3_call_and_operator_diagnostics_report_exact_spans() {
+        let src = "// αβγ\r\nvoid f<T: Copyable>() {}\r\nint main() {\r\n    f();\r\n    return 0;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                4,
+                5,
+                "cannot infer type parameter 'T' in call to 'f'".to_string()
+            )]
+        );
+        let src = "// αβγ\r\nstruct Point { int x; }\r\nint main() {\r\n    Point p = { 1 };\r\n    bool b = p < p;\r\n    return 0;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(5, 14, "cannot apply '<' to Point and Point".to_string())]
         );
     }
 }
