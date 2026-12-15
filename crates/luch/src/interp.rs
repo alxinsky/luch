@@ -184,11 +184,16 @@ fn run_inner(program: &Program) -> Result<RunResult, Diagnostic> {
             }
         }
     }
+    let mut interfaces: HashMap<&str, &InterfaceDecl> = HashMap::new();
+    for decl in &program.interfaces {
+        interfaces.insert(decl.name.as_str(), decl);
+    }
     let mut interp = Interpreter {
         functions,
         drops,
         structs,
         enums,
+        interfaces,
         output: String::new(),
         depth: 0,
         current_ret: None,
@@ -214,6 +219,7 @@ struct Interpreter<'a> {
     drops: HashMap<&'a str, &'a Function>,
     structs: HashMap<&'a str, &'a StructDecl>,
     enums: HashMap<&'a str, &'a EnumDecl>,
+    interfaces: HashMap<&'a str, &'a InterfaceDecl>,
     output: String,
     depth: usize,
     current_ret: Option<Type>,
@@ -421,6 +427,240 @@ impl<'a> Interpreter<'a> {
             .zip(args.iter())
             .map(|(p, a)| (p.name.clone(), a.clone()))
             .collect()
+    }
+
+    fn infer_generic_type_args(
+        &mut self,
+        func: &'a Function,
+        arg_types: &[Type],
+        expected_ret: Option<&Type>,
+    ) -> Option<HashMap<String, Type>> {
+        if func.params.len() != arg_types.len() {
+            return None;
+        }
+        let mut map = HashMap::new();
+        for p in &func.type_params {
+            map.insert(p.name.clone(), self.fresh_infer());
+        }
+        let inst_params: Vec<Type> = func
+            .params
+            .iter()
+            .map(|p| subst_type_runtime(&p.ty, &map))
+            .collect();
+        for (inst, actual) in inst_params.iter().zip(arg_types.iter()) {
+            if !self.unify_types(inst, actual) {
+                return None;
+            }
+        }
+        if let Some(ret) = expected_ret {
+            let inst_ret = subst_type_runtime(&func.ret, &map);
+            if !self.unify_types(&inst_ret, ret) {
+                return None;
+            }
+        }
+        let mut out = HashMap::new();
+        for p in &func.type_params {
+            let tmpl = map.get(&p.name).cloned().unwrap_or(Type::Void);
+            let resolved = self.resolve_infer(&tmpl);
+            if self.has_infer(&resolved) {
+                return None;
+            }
+            out.insert(p.name.clone(), resolved);
+        }
+        Some(out)
+    }
+
+    fn resolve_witness_table(&mut self, ty: &Type, interface: &str) -> Option<WitnessTable> {
+        let decl = *self.interfaces.get(interface)?;
+        let mut methods = HashMap::new();
+        for method in &decl.methods {
+            if let Some(builtin) = builtin_witness_target(ty, interface, &method.name) {
+                methods.insert(method.name.clone(), WitnessTarget::Builtin(builtin));
+                continue;
+            }
+            let func = *self.functions.get(method.name.as_str())?;
+            let expected_params: Vec<Type> = method
+                .params
+                .iter()
+                .map(|p| subst_self_runtime(&p.ty, ty))
+                .collect();
+            let expected_ret = subst_self_runtime(&method.ret, ty);
+            let type_args = if func.type_params.is_empty() {
+                let conventions_ok = func
+                    .params
+                    .iter()
+                    .zip(method.params.iter())
+                    .all(|(a, b)| a.convention == b.convention);
+                if !conventions_ok || func.params.len() != expected_params.len() {
+                    return None;
+                }
+                HashMap::new()
+            } else {
+                let conventions_ok = func
+                    .params
+                    .iter()
+                    .zip(method.params.iter())
+                    .all(|(a, b)| a.convention == b.convention);
+                if !conventions_ok {
+                    return None;
+                }
+                self.infer_generic_type_args(func, &expected_params, Some(&expected_ret))?
+            };
+            methods.insert(
+                method.name.clone(),
+                WitnessTarget::Function {
+                    name: method.name.clone(),
+                    type_args,
+                },
+            );
+        }
+        Some(WitnessTable {
+            interface: interface.to_string(),
+            methods,
+        })
+    }
+
+    fn lookup_witness_method(&self, ty: &Type, method: &str) -> Option<WitnessTarget> {
+        let frame = self.frames.last()?;
+        for ((key_ty, _), table) in &frame.witnesses {
+            if key_ty == ty {
+                if let Some(target) = table.methods.get(method) {
+                    return Some(target.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn witness_target_for_expr(
+        &self,
+        expr: &Expr,
+        method: &str,
+        scopes: &[Scope],
+    ) -> Option<WitnessTarget> {
+        let place = self.place_of_expr(expr, None, scopes)?;
+        let value = self.get_at(&place)?;
+        let ty = Self::runtime_type_of_value(value)?;
+        self.lookup_witness_method(&ty, method)
+    }
+
+    fn eval_builtin_witness(
+        &mut self,
+        op: WitnessBuiltin,
+        left: Value,
+        right: Value,
+        span: Span,
+    ) -> Result<Value, Diagnostic> {
+        match op {
+            WitnessBuiltin::Equal => Ok(Value::Bool(values_equal(&left, &right))),
+            WitnessBuiltin::Less => match (&left, &right) {
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a < b)),
+                _ => Err(internal_error(span)),
+            },
+            WitnessBuiltin::Add
+            | WitnessBuiltin::Sub
+            | WitnessBuiltin::Mul
+            | WitnessBuiltin::Div
+            | WitnessBuiltin::Rem => {
+                let (a, b) = match (&left, &right) {
+                    (Value::Int(a), Value::Int(b)) => (*a, *b),
+                    _ => return Err(internal_error(span)),
+                };
+                let result = match op {
+                    WitnessBuiltin::Add => a.checked_add(b),
+                    WitnessBuiltin::Sub => a.checked_sub(b),
+                    WitnessBuiltin::Mul => a.checked_mul(b),
+                    WitnessBuiltin::Div => {
+                        if b == 0 {
+                            return Err(runtime_error(span, "division by zero"));
+                        }
+                        a.checked_div(b)
+                    }
+                    WitnessBuiltin::Rem => {
+                        if b == 0 {
+                            return Err(runtime_error(span, "remainder by zero"));
+                        }
+                        a.checked_rem(b)
+                    }
+                    _ => return Err(internal_error(span)),
+                };
+                match result {
+                    Some(n) => Ok(Value::Int(n)),
+                    None => Err(runtime_error(span, "integer overflow")),
+                }
+            }
+        }
+    }
+
+    fn invoke_witness_target(
+        &mut self,
+        target: &WitnessTarget,
+        args: &[&Expr],
+        span: Span,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<Value, Diagnostic> {
+        match target {
+            WitnessTarget::Builtin(op) => {
+                if args.len() != 2 {
+                    return Err(internal_error(span));
+                }
+                let left = self.eval_expr(args[0], None, scopes)?;
+                let right = self.eval_expr(args[1], None, scopes)?;
+                self.eval_builtin_witness(*op, left, right, span)
+            }
+            WitnessTarget::Function { name, type_args } => {
+                let func = *self
+                    .functions
+                    .get(name.as_str())
+                    .ok_or_else(|| internal_error(span))?;
+                let call_args =
+                    self.prepare_call_args_with_types(func, type_args, args, span, scopes)?;
+                self.call_function_with_type_args(func, call_args, span, type_args.clone())
+            }
+        }
+    }
+
+    fn resolve_operator_target(
+        &mut self,
+        left_ty: &Type,
+        right_ty: &Type,
+        method: &str,
+        expected_ret: &Type,
+    ) -> Option<WitnessTarget> {
+        if let Some(target) = self.lookup_witness_method(left_ty, method) {
+            return Some(target);
+        }
+        let func = *self.functions.get(method)?;
+        if func.type_params.is_empty() {
+            return Some(WitnessTarget::Function {
+                name: method.to_string(),
+                type_args: HashMap::new(),
+            });
+        }
+        let type_args = self.infer_generic_type_args(
+            func,
+            &[left_ty.clone(), right_ty.clone()],
+            Some(expected_ret),
+        )?;
+        Some(WitnessTarget::Function {
+            name: method.to_string(),
+            type_args,
+        })
+    }
+
+    fn eval_operand_place(
+        &mut self,
+        expr: &Expr,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<PlaceRef, Diagnostic> {
+        if let Some(place) = self.ensure_place(expr, None, scopes)? {
+            if self.get_at(&place).is_some() {
+                return Ok(place);
+            }
+            return Err(internal_error(expr_span(expr)));
+        }
+        let value = self.eval_expr(expr, None, scopes)?;
+        Ok(self.alloc_temp(value))
     }
 
     fn alloc_slot(&mut self, value: Option<Value>) -> usize {
@@ -751,9 +991,22 @@ impl<'a> Interpreter<'a> {
         if func.params.len() != args.len() {
             return Err(runtime_error(call_span, "wrong number of arguments"));
         }
+        let mut witnesses = HashMap::new();
+        for p in &func.type_params {
+            if let Some(actual_ty) = type_args.get(&p.name).cloned() {
+                for bound in &p.bounds {
+                    if bound.name == "Copyable" {
+                        continue;
+                    }
+                    if let Some(table) = self.resolve_witness_table(&actual_ty, &bound.name) {
+                        witnesses.insert((actual_ty.clone(), bound.name.clone()), table);
+                    }
+                }
+            }
+        }
         self.frames.push(Frame {
             type_args,
-            witnesses: HashMap::new(),
+            witnesses,
         });
         self.depth += 1;
         let resolved_ret = self.resolve_type(&func.ret);
@@ -1614,8 +1867,85 @@ impl<'a> Interpreter<'a> {
                 _ => Err(internal_error(span)),
             };
         }
-        let left_value = self.eval_expr(left, None, scopes)?;
-        let right_value = self.eval_expr(right, None, scopes)?;
+        let left_place = self.eval_operand_place(left, scopes)?;
+        let right_place = self.eval_operand_place(right, scopes)?;
+        let left_ty = {
+            let value = self
+                .get_at(&left_place)
+                .ok_or_else(|| internal_error(span))?;
+            Self::runtime_type_of_value(value).ok_or_else(|| internal_error(span))?
+        };
+        let right_ty = {
+            let value = self
+                .get_at(&right_place)
+                .ok_or_else(|| internal_error(span))?;
+            Self::runtime_type_of_value(value).ok_or_else(|| internal_error(span))?
+        };
+        let left_primitive = matches!(left_ty, Type::Int | Type::Bool | Type::String);
+        let right_primitive = matches!(right_ty, Type::Int | Type::Bool | Type::String);
+        if left_primitive && right_primitive {
+            let left_value = self
+                .get_cloned_at(&left_place)
+                .ok_or_else(|| internal_error(span))?;
+            let right_value = self
+                .get_cloned_at(&right_place)
+                .ok_or_else(|| internal_error(span))?;
+            return self.eval_primitive_binary(op, left_value, right_value, span);
+        }
+        let Some((_, method)) = operator_interface_runtime(op) else {
+            return Err(internal_error(span));
+        };
+        let expected_ret = match op {
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => Type::Bool,
+            _ => left_ty.clone(),
+        };
+        let target = self
+            .resolve_operator_target(&left_ty, &right_ty, method, &expected_ret)
+            .ok_or_else(|| internal_error(span))?;
+        match op {
+            BinaryOp::Eq => {
+                self.invoke_operator_binary(&target, left_place, right_place, span, scopes)
+            }
+            BinaryOp::Ne => {
+                let value =
+                    self.invoke_operator_binary(&target, left_place, right_place, span, scopes)?;
+                Ok(Value::Bool(!as_bool(value, span)?))
+            }
+            BinaryOp::Lt => {
+                self.invoke_operator_binary(&target, left_place, right_place, span, scopes)
+            }
+            BinaryOp::Le => {
+                let value =
+                    self.invoke_operator_binary(&target, right_place, left_place, span, scopes)?;
+                Ok(Value::Bool(!as_bool(value, span)?))
+            }
+            BinaryOp::Gt => {
+                self.invoke_operator_binary(&target, right_place, left_place, span, scopes)
+            }
+            BinaryOp::Ge => {
+                let value =
+                    self.invoke_operator_binary(&target, left_place, right_place, span, scopes)?;
+                Ok(Value::Bool(!as_bool(value, span)?))
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                self.invoke_operator_binary(&target, left_place, right_place, span, scopes)
+            }
+            BinaryOp::And | BinaryOp::Or => Err(internal_error(span)),
+        }
+    }
+
+    fn eval_primitive_binary(
+        &mut self,
+        op: BinaryOp,
+        left_value: Value,
+        right_value: Value,
+        span: Span,
+    ) -> Result<Value, Diagnostic> {
         match op {
             BinaryOp::Eq => Ok(Value::Bool(values_equal(&left_value, &right_value))),
             BinaryOp::Ne => Ok(Value::Bool(!values_equal(&left_value, &right_value))),
@@ -1662,6 +1992,54 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Bool(result))
             }
             BinaryOp::And | BinaryOp::Or => Err(internal_error(span)),
+        }
+    }
+
+    fn invoke_operator_binary(
+        &mut self,
+        target: &WitnessTarget,
+        left_place: PlaceRef,
+        right_place: PlaceRef,
+        span: Span,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<Value, Diagnostic> {
+        match target {
+            WitnessTarget::Builtin(op) => {
+                let left = self
+                    .get_cloned_at(&left_place)
+                    .ok_or_else(|| internal_error(span))?;
+                let right = self
+                    .get_cloned_at(&right_place)
+                    .ok_or_else(|| internal_error(span))?;
+                self.eval_builtin_witness(*op, left, right, span)
+            }
+            WitnessTarget::Function { name, type_args } => {
+                let func = *self
+                    .functions
+                    .get(name.as_str())
+                    .ok_or_else(|| internal_error(span))?;
+                if func.params.len() != 2 {
+                    return Err(internal_error(span));
+                }
+                let mut call_args = Vec::with_capacity(2);
+                for (i, param) in func.params.iter().enumerate() {
+                    let place = if i == 0 {
+                        left_place.clone()
+                    } else {
+                        right_place.clone()
+                    };
+                    match param.convention {
+                        ParamConvention::ReadOnly => call_args.push(CallArg::BorrowRead(place)),
+                        ParamConvention::Inout => call_args.push(CallArg::BorrowMut(place)),
+                        ParamConvention::Take => {
+                            let value = self.take_at(&place).ok_or_else(|| internal_error(span))?;
+                            call_args.push(CallArg::Owned(value));
+                        }
+                    }
+                }
+                let _ = scopes;
+                self.call_function_with_type_args(func, call_args, span, type_args.clone())
+            }
         }
     }
 
@@ -1820,6 +2198,12 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        if let Some(first) = args.first() {
+            if let Some(target) = self.witness_target_for_expr(first, name, scopes) {
+                let arg_refs: Vec<&Expr> = args.iter().collect();
+                return self.invoke_witness_target(&target, &arg_refs, span, scopes);
+            }
+        }
         if let Some(func) = self.functions.get(name).copied() {
             let arg_refs: Vec<&Expr> = args.iter().collect();
             if !func.type_params.is_empty() {
@@ -1853,6 +2237,12 @@ impl<'a> Interpreter<'a> {
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
+        if let Some(target) = self.witness_target_for_expr(receiver, method, scopes) {
+            let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+            arg_refs.push(receiver);
+            arg_refs.extend(args.iter());
+            return self.invoke_witness_target(&target, &arg_refs, span, scopes);
+        }
         let Some(func) = self.functions.get(method).copied() else {
             return Err(runtime_error(
                 method_span,
@@ -2016,41 +2406,110 @@ impl<'a> Interpreter<'a> {
         span: Span,
         scopes: &mut Vec<Scope>,
     ) -> Result<Vec<CallArg>, Diagnostic> {
+        self.prepare_call_args_with_types(func, &HashMap::new(), args, span, scopes)
+    }
+
+    fn prepare_call_args_with_types(
+        &mut self,
+        func: &Function,
+        type_args: &HashMap<String, Type>,
+        args: &[&Expr],
+        span: Span,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<Vec<CallArg>, Diagnostic> {
         if func.params.len() != args.len() {
             return Err(runtime_error(span, "wrong number of arguments"));
         }
+        let param_types: Vec<Type> = func
+            .params
+            .iter()
+            .map(|p| {
+                let resolved = subst_type_runtime(&p.ty, type_args);
+                self.resolve_type(&resolved)
+            })
+            .collect();
         let mut out = Vec::with_capacity(args.len());
-        for (param, arg) in func.params.iter().zip(args.iter()) {
+        for ((param, arg), param_ty) in func.params.iter().zip(args.iter()).zip(param_types.iter())
+        {
             match param.convention {
                 ParamConvention::ReadOnly => {
-                    if let Some(place) = self.ensure_place(arg, Some(&param.ty), scopes)? {
+                    if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
                         out.push(CallArg::BorrowRead(place));
                     } else {
-                        let value = self.eval_expr(arg, Some(&param.ty), scopes)?;
+                        let value = self.eval_expr(arg, Some(param_ty), scopes)?;
                         let place = self.alloc_temp(value);
                         out.push(CallArg::BorrowRead(place));
                     }
                 }
                 ParamConvention::Inout => {
                     let place = self
-                        .ensure_place(arg, Some(&param.ty), scopes)?
+                        .ensure_place(arg, Some(param_ty), scopes)?
                         .ok_or_else(|| internal_error(expr_span(arg)))?;
                     out.push(CallArg::BorrowMut(place));
                 }
                 ParamConvention::Take => {
-                    if let Some(place) = self.ensure_place(arg, Some(&param.ty), scopes)? {
+                    if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
                         let value = self
                             .take_at(&place)
                             .ok_or_else(|| internal_error(expr_span(arg)))?;
                         out.push(CallArg::Owned(value));
                     } else {
-                        let value = self.eval_expr(arg, Some(&param.ty), scopes)?;
+                        let value = self.eval_expr(arg, Some(param_ty), scopes)?;
                         out.push(CallArg::Owned(value));
                     }
                 }
             }
         }
         Ok(out)
+    }
+}
+
+fn as_bool(value: Value, span: Span) -> Result<bool, Diagnostic> {
+    match value {
+        Value::Bool(b) => Ok(b),
+        _ => Err(internal_error(span)),
+    }
+}
+
+fn subst_self_runtime(ty: &Type, self_ty: &Type) -> Type {
+    match ty {
+        Type::SelfType => self_ty.clone(),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_self_runtime(a, self_ty))
+                .collect(),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn builtin_witness_target(ty: &Type, interface: &str, method: &str) -> Option<WitnessBuiltin> {
+    match (ty, interface, method) {
+        (Type::Int | Type::Bool | Type::String, "Equatable", "equal") => {
+            Some(WitnessBuiltin::Equal)
+        }
+        (Type::Int, "Ordered", "less") => Some(WitnessBuiltin::Less),
+        (Type::Int, "Add", "add") => Some(WitnessBuiltin::Add),
+        (Type::Int, "Sub", "sub") => Some(WitnessBuiltin::Sub),
+        (Type::Int, "Mul", "mul") => Some(WitnessBuiltin::Mul),
+        (Type::Int, "Div", "div") => Some(WitnessBuiltin::Div),
+        (Type::Int, "Rem", "rem") => Some(WitnessBuiltin::Rem),
+        _ => None,
+    }
+}
+
+fn operator_interface_runtime(op: BinaryOp) -> Option<(&'static str, &'static str)> {
+    match op {
+        BinaryOp::Add => Some(("Add", "add")),
+        BinaryOp::Sub => Some(("Sub", "sub")),
+        BinaryOp::Mul => Some(("Mul", "mul")),
+        BinaryOp::Div => Some(("Div", "div")),
+        BinaryOp::Rem => Some(("Rem", "rem")),
+        BinaryOp::Eq | BinaryOp::Ne => Some(("Equatable", "equal")),
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => Some(("Ordered", "less")),
+        BinaryOp::And | BinaryOp::Or => None,
     }
 }
 
@@ -2798,6 +3257,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.output, "ok");
+    }
+
+    #[test]
+    fn interprets_m3_overloaded_operators() {
+        let src = "struct Point { int x; int y; } bool equal(Point a, Point b) { return a.x == b.x && a.y == b.y; } bool less(Point a, Point b) { if (a.x != b.x) { return a.x < b.x; } return a.y < b.y; } Point add(Point a, Point b) { return Point { a.x + b.x, a.y + b.y }; } Point sub(Point a, Point b) { return Point { a.x - b.x, a.y - b.y }; } Point mul(Point a, Point b) { return Point { a.x * b.x, a.y * b.y }; } Point div(Point a, Point b) { return Point { a.x / b.x, a.y / b.y }; } Point rem(Point a, Point b) { return Point { a.x % b.x, a.y % b.y }; } int main() { Point p = { 1, 2 }; Point q = { 1, 3 }; Point r = { 2, 1 }; print_bool(p == q); print_bool(p != q); print_bool(p < q); print_bool(p <= q); print_bool(p > q); print_bool(r > p); print_bool(p >= q); print_bool(p >= p); Point s = p + q; print_int(s.x); print_int(s.y); print_int((r - p).x); print_int((r * p).y); print_int((r / p).y); print_int((r % p).y); return 0; }";
+        let result = run_src(src).unwrap();
+        assert_eq!(result.output, "falsetruetruetruefalsetruefalsetrue251201");
+    }
+
+    #[test]
+    fn interprets_m3_generic_constraints_and_interface_methods() {
+        let src = "struct Point { int x; int y; } bool equal(Point a, Point b) { return a.x == b.x && a.y == b.y; } bool less(Point a, Point b) { return a.x < b.x || (a.x == b.x && a.y < b.y); } Point add(Point a, Point b) { return Point { a.x + b.x, a.y + b.y }; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } bool same<T: Equatable>(T a, T b) { return a == b; } T add2<T: Add + Copyable>(T a, T b) { return a + b; } bool eq_method<T: Equatable>(T a, T b) { return a.equal(b); } bool less_method<T: Ordered>(T a, T b) { return a.less(b); } bool less_plain<T: Ordered>(T a, T b) { return less(a, b); } int main() { Point p = { 1, 2 }; Point q = { 3, 4 }; print_int(max(3, 7)); Point m = max(p, q); print_int(m.x); print_bool(same(4, 4)); print_bool(same(true, false)); print_bool(same(\"a\", \"a\")); print_bool(same(p, p)); print_int(add2(2, 5)); Point s = add2(p, q); print_int(s.x); print_bool(eq_method(p, q)); print_bool(less_method(p, q)); print_bool(less_plain(1, 2)); return 0; }";
+        let result = run_src(src).unwrap();
+        assert_eq!(result.output, "73truefalsetruetrue74falsetruetrue");
+    }
+
+    #[test]
+    fn interprets_m3_generic_witnesses_and_drop_constraints() {
+        let src = "struct Box<T> { T value; } bool less<T: Ordered>(Box<T> a, Box<T> b) { return a.value < b.value; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int main() { Box<int> a = Box { value = 1 }; Box<int> b = Box { value = 2 }; Box<int> m = max(a, b); print_int(m.value); return 0; }";
+        let result = run_src(src).unwrap();
+        assert_eq!(result.output, "2");
+
+        let src = "struct F { int id; } void drop(inout F f) { print_string(\"drop\"); print_int(f.id); } bool less(F a, F b) { return a.id < b.id; } T max_take<T: Ordered>(take T a, take T b) { if (a < b) { return b; } return a; } int main() { F a = F { 1 }; F b = F { 2 }; F m = max_take(a, b); print_string(\"m\"); print_int(m.id); return 0; }";
+        let result = run_src(src).unwrap();
+        assert_eq!(result.output, "drop1m2drop2");
+
+        let src = "T div2<T: Div + Copyable>(T a, T b) { return a / b; } int main() { print_int(div2(5, 0)); return 0; }";
+        let err = run_src(src).unwrap_err();
+        assert_eq!(err, "runtime error: division by zero");
+    }
+
+    #[test]
+    fn interprets_m3_custom_interface_witnesses() {
+        let src = "interface Printable { string to_string(Self self); } struct Point { int x; } string to_string(Point p) { return \"pt\"; } string render<T: Printable>(T x) { return x.to_string(); } string render2<T: Printable>(T x) { return to_string(x); } int main() { Point p = { 1 }; print_string(render(p)); print_string(render2(p)); return 0; }";
+        let result = run_src(src).unwrap();
+        assert_eq!(result.output, "ptpt");
     }
 
     #[test]
