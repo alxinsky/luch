@@ -23,6 +23,8 @@ pub enum TokenKind {
     KwCase,
     KwDefault,
     KwIs,
+    KwInout,
+    KwTake,
     LParen,
     RParen,
     LBrace,
@@ -266,6 +268,8 @@ impl<'a> Lexer<'a> {
             "case" => TokenKind::KwCase,
             "default" => TokenKind::KwDefault,
             "is" => TokenKind::KwIs,
+            "inout" => TokenKind::KwInout,
+            "take" => TokenKind::KwTake,
             _ => TokenKind::Ident(text.to_string()),
         };
         self.push(kind, start);
@@ -554,6 +558,14 @@ mod tests {
                 TokenKind::Colon,
                 TokenKind::Eof,
             ]
+        );
+    }
+
+    #[test]
+    fn lexes_m2_parameter_keywords() {
+        assert_eq!(
+            kinds("inout take"),
+            vec![TokenKind::KwInout, TokenKind::KwTake, TokenKind::Eof]
         );
     }
 

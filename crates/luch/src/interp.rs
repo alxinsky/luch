@@ -588,6 +588,7 @@ impl<'a> Interpreter<'a> {
                 fields,
                 span,
             } => self.eval_struct_literal(type_name, fields, *span, expected, scopes),
+            Expr::MethodCall { span, .. } => Err(internal_error(*span)),
             Expr::Call { name, args, span } => self.eval_call(name, args, *span, expected, scopes),
         }
     }

@@ -1234,6 +1234,10 @@ impl Checker {
                 }
                 Some(Type::Named(struct_name))
             }
+            Expr::MethodCall { span, .. } => {
+                self.push_error(*span, "undefined function");
+                None
+            }
             Expr::Call { name, args, span } => {
                 if let Some(Type::Named(enum_name)) = expected {
                     if let Some(info) = self.enums.get(enum_name).cloned() {
@@ -1388,7 +1392,8 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::Call { span, .. }
         | Expr::Field { span, .. }
         | Expr::QualifiedCall { span, .. }
-        | Expr::StructLiteral { span, .. } => *span,
+        | Expr::StructLiteral { span, .. }
+        | Expr::MethodCall { span, .. } => *span,
     }
 }
 

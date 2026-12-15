@@ -245,9 +245,17 @@ impl<'a> Parser<'a> {
         if !self.check(TokenKind::RParen) {
             loop {
                 let pstart = self.at().span.start;
+                let convention = if self.eat(TokenKind::KwInout) {
+                    ParamConvention::Inout
+                } else if self.eat(TokenKind::KwTake) {
+                    ParamConvention::Take
+                } else {
+                    ParamConvention::ReadOnly
+                };
                 let (ty, ty_span) = self.parse_type()?;
                 let (pname, ntok) = self.expect_ident("parameter name")?;
                 params.push(Param {
+                    convention,
                     ty,
                     ty_span,
                     name: pname,
@@ -631,8 +639,10 @@ impl<'a> Parser<'a> {
         let mut bindings = Vec::new();
         if !self.check(TokenKind::RParen) {
             loop {
+                let is_take = self.eat(TokenKind::KwTake);
                 let (name, tok) = self.expect_ident("binding name")?;
                 bindings.push(PatternBinding {
+                    is_take,
                     name,
                     span: tok.span,
                 });
@@ -711,9 +721,9 @@ impl<'a> Parser<'a> {
             self.advance();
             let (field_name, field_tok) = self.expect_ident("field name")?;
             if self.check(TokenKind::LParen) {
+                let args = self.parse_arg_list()?;
+                let span = Span::new(start, self.prev_end);
                 if let Expr::Ident(type_name, type_span) = expr {
-                    let args = self.parse_arg_list()?;
-                    let span = Span::new(start, self.prev_end);
                     return Ok(Expr::QualifiedCall {
                         type_name,
                         type_name_span: type_span,
@@ -723,7 +733,13 @@ impl<'a> Parser<'a> {
                         span,
                     });
                 }
-                return Err(self.here_error("unexpected '(' after field access"));
+                return Ok(Expr::MethodCall {
+                    receiver: Box::new(expr),
+                    method: field_name,
+                    method_span: field_tok.span,
+                    args,
+                    span,
+                });
             }
             let span = Span::new(start, field_tok.span.end);
             expr = Expr::Field {
@@ -946,6 +962,8 @@ fn describe(kind: &TokenKind) -> &'static str {
         TokenKind::KwCase => "'case'",
         TokenKind::KwDefault => "'default'",
         TokenKind::KwIs => "'is'",
+        TokenKind::KwInout => "'inout'",
+        TokenKind::KwTake => "'take'",
         TokenKind::Int(_) => "integer literal",
         TokenKind::Str(_) => "string literal",
         TokenKind::Ident(_) => "identifier",
@@ -1296,6 +1314,119 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parses_m2_parameter_conventions() {
+        let program = parse_src("void scale(inout Point p, take File f, int n) {}").unwrap();
+        let f = &program.functions[0];
+        let cs: Vec<_> = f.params.iter().map(|p| p.convention).collect();
+        assert_eq!(
+            cs,
+            vec![
+                ParamConvention::Inout,
+                ParamConvention::Take,
+                ParamConvention::ReadOnly
+            ]
+        );
+        assert_eq!(f.params[0].ty, Type::Named("Point".into()));
+        assert_eq!(f.params[0].name, "p");
+        assert_eq!(f.params[1].ty, Type::Named("File".into()));
+        assert_eq!(f.params[2].ty, Type::Int);
+    }
+
+    #[test]
+    fn parses_m2_take_pattern_bindings() {
+        let program = parse_src(
+            "enum E { A(File f, int n) } int g(E e) { switch e { case A(take f, n): return n; } if e is A(take f, n) { return 0; } return 1; }",
+        )
+        .unwrap();
+        let stmts = &program.functions[0].body.stmts;
+        match &stmts[0] {
+            Stmt::Switch { arms, .. } => match &arms[0].patterns[0].kind {
+                PatternKind::Variant { bindings, .. } => {
+                    assert_eq!(bindings.len(), 2);
+                    assert!(bindings[0].is_take);
+                    assert_eq!(bindings[0].name, "f");
+                    assert!(!bindings[1].is_take);
+                    assert_eq!(bindings[1].name, "n");
+                }
+                other => panic!("expected variant pattern, got {:?}", other),
+            },
+            other => panic!("expected switch, got {:?}", other),
+        }
+        match &stmts[1] {
+            Stmt::If(ifstmt) => match &ifstmt.cond {
+                IfCond::Is { pattern, .. } => match &pattern.kind {
+                    PatternKind::Variant { bindings, .. } => {
+                        assert_eq!(bindings.len(), 2);
+                        assert!(bindings[0].is_take);
+                        assert_eq!(bindings[0].name, "f");
+                        assert!(!bindings[1].is_take);
+                    }
+                    other => panic!("expected variant pattern, got {:?}", other),
+                },
+                other => panic!("expected is condition, got {:?}", other),
+            },
+            other => panic!("expected if, got {:?}", other),
+        }
+        let err =
+            parse_src("enum E { A(File f) } int g(E e) { switch e { case A(take): return 0; } }")
+                .unwrap_err();
+        assert!(
+            err.message.contains("expected binding name"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn parses_m2_dot_call_forms() {
+        let program =
+            parse_src("void f(Point p) { p.inc(1); a.b.f(2); make().g(); p.x = 1; }").unwrap();
+        let stmts = &program.functions[0].body.stmts;
+        match &stmts[0] {
+            Stmt::Expr(Expr::QualifiedCall {
+                type_name,
+                variant,
+                args,
+                ..
+            }) => {
+                assert_eq!(type_name, "p");
+                assert_eq!(variant, "inc");
+                assert_eq!(args.len(), 1);
+            }
+            other => panic!("expected qualified call, got {:?}", other),
+        }
+        match &stmts[1] {
+            Stmt::Expr(Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            }) => {
+                assert_eq!(method, "f");
+                assert_eq!(args.len(), 1);
+                assert!(matches!(**receiver, Expr::Field { .. }));
+            }
+            other => panic!("expected method call, got {:?}", other),
+        }
+        match &stmts[2] {
+            Stmt::Expr(Expr::MethodCall {
+                receiver, method, ..
+            }) => {
+                assert_eq!(method, "g");
+                assert!(matches!(**receiver, Expr::Call { .. }));
+            }
+            other => panic!("expected method call, got {:?}", other),
+        }
+        match &stmts[3] {
+            Stmt::Assign { target, .. } => {
+                assert_eq!(target.root, "p");
+                assert_eq!(target.fields.len(), 1);
+            }
+            other => panic!("expected assignment, got {:?}", other),
+        }
+    }
+
     fn first_stmt(src: &str) -> Stmt {
         let program = parse_src(src).unwrap();
         program.functions[0].body.stmts[0].clone()
@@ -1492,12 +1623,12 @@ mod tests {
     #[test]
     fn parses_explicit_struct_literals_inside_switch_scrutinees() {
         let stmt = first_stmt(
-            "int f(Point p) { switch take(Point { 1 }) { case 0: return 0; default: return 1; } }",
+            "int f(Point p) { switch probe(Point { 1 }) { case 0: return 0; default: return 1; } }",
         );
         match stmt {
             Stmt::Switch { scrutinee, .. } => match scrutinee {
                 Expr::Call { name, args, .. } => {
-                    assert_eq!(name, "take");
+                    assert_eq!(name, "probe");
                     assert_eq!(args.len(), 1);
                     match &args[0] {
                         Expr::StructLiteral {

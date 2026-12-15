@@ -79,8 +79,16 @@ pub struct Function {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamConvention {
+    ReadOnly,
+    Inout,
+    Take,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Param {
+    pub convention: ParamConvention,
     pub ty: Type,
     pub ty_span: Span,
     pub name: String,
@@ -160,6 +168,7 @@ pub enum PatternKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatternBinding {
+    pub is_take: bool,
     pub name: String,
     pub span: Span,
 }
@@ -281,6 +290,13 @@ pub enum Expr {
     StructLiteral {
         type_name: Option<(String, Span)>,
         fields: StructLiteralFields,
+        span: Span,
+    },
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        method_span: Span,
+        args: Vec<Expr>,
         span: Span,
     },
 }
