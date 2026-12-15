@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::ast::*;
 use crate::builtins::{self, Builtin};
+use crate::check::{CheckInfo, ReturnMode};
 use crate::const_eval::{self, ConstValue};
 use crate::diag::Diagnostic;
 use crate::span::Span;
@@ -96,9 +97,27 @@ struct MatchBinding {
     mode: BindingMode,
 }
 
-enum Flow {
-    Normal,
+enum Trap {
+    Runtime(Diagnostic),
     Return(Value),
+    Fail(Value),
+    CatchReturn(Value),
+}
+
+impl From<Diagnostic> for Trap {
+    fn from(diag: Diagnostic) -> Self {
+        Trap::Runtime(diag)
+    }
+}
+
+#[derive(Clone)]
+struct CatchRuntime {
+    fallback_ty: Option<Type>,
+}
+
+enum ResultPayload {
+    Ok(Value),
+    Error(Value),
 }
 
 #[derive(Clone)]
@@ -133,17 +152,22 @@ enum WitnessBuiltin {
 }
 
 pub fn run(program: &Program) -> Result<RunResult, Diagnostic> {
+    run_with_info(program, &CheckInfo::default())
+}
+
+pub fn run_with_info(program: &Program, info: &CheckInfo) -> Result<RunResult, Diagnostic> {
     let program = program.clone();
+    let info = info.clone();
     let handle = std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
-        .spawn(move || run_inner(&program))
+        .spawn(move || run_inner(&program, &info))
         .map_err(|_| runtime_error(Span::new(0, 0), "cannot start interpreter"))?;
     handle
         .join()
         .map_err(|_| runtime_error(Span::new(0, 0), "interpreter panicked"))?
 }
 
-fn run_inner(program: &Program) -> Result<RunResult, Diagnostic> {
+fn run_inner(program: &Program, info: &CheckInfo) -> Result<RunResult, Diagnostic> {
     let main_fn = match program.functions.iter().find(|f| f.name == "main") {
         Some(f) => f,
         None => return Err(Diagnostic::new(Span::new(0, 0), "missing main function")),
@@ -193,16 +217,20 @@ fn run_inner(program: &Program) -> Result<RunResult, Diagnostic> {
         structs,
         enums,
         interfaces,
+        info,
         output: String::new(),
         depth: 0,
         current_ret: None,
         slots: Vec::new(),
         temps: Vec::new(),
         frames: Vec::new(),
+        catch_stack: Vec::new(),
         next_infer: 0,
         infer_subst: HashMap::new(),
     };
-    let value = interp.call_function(main_fn, Vec::new(), Span::new(0, 0))?;
+    let value = interp
+        .call_function(main_fn, Vec::new(), Span::new(0, 0))
+        .map_err(trap_to_diagnostic)?;
     let exit_code = match value {
         Value::Int(n) => n as i32,
         _ => return Err(runtime_error(Span::new(0, 0), "main did not return int")),
@@ -219,12 +247,14 @@ struct Interpreter<'a> {
     structs: HashMap<&'a str, &'a StructDecl>,
     enums: HashMap<&'a str, &'a EnumDecl>,
     interfaces: HashMap<&'a str, &'a InterfaceDecl>,
+    info: &'a CheckInfo,
     output: String,
     depth: usize,
     current_ret: Option<Type>,
     slots: Vec<Option<Value>>,
     temps: Vec<usize>,
     frames: Vec<Frame>,
+    catch_stack: Vec<CatchRuntime>,
     next_infer: u32,
     infer_subst: HashMap<u32, Type>,
 }
@@ -543,7 +573,7 @@ impl<'a> Interpreter<'a> {
         expr: &Expr,
         method: &str,
         scopes: &mut Vec<Scope>,
-    ) -> Result<(Option<PlaceRef>, Option<WitnessTarget>, bool), Diagnostic> {
+    ) -> Result<(Option<PlaceRef>, Option<WitnessTarget>, bool), Trap> {
         if let Some(place) = self.place_of_expr(expr, None, scopes) {
             if let Some(value) = self.get_at(&place) {
                 if let Some(ty) = Self::runtime_type_of_value(value) {
@@ -574,12 +604,12 @@ impl<'a> Interpreter<'a> {
         left: Value,
         right: Value,
         span: Span,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         match op {
             WitnessBuiltin::Equal => Ok(Value::Bool(values_equal(&left, &right))),
             WitnessBuiltin::Less => match (&left, &right) {
                 (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a < b)),
-                _ => Err(internal_error(span)),
+                _ => Err(trap_internal(span)),
             },
             WitnessBuiltin::Add
             | WitnessBuiltin::Sub
@@ -588,7 +618,7 @@ impl<'a> Interpreter<'a> {
             | WitnessBuiltin::Rem => {
                 let (a, b) = match (&left, &right) {
                     (Value::Int(a), Value::Int(b)) => (*a, *b),
-                    _ => return Err(internal_error(span)),
+                    _ => return Err(trap_internal(span)),
                 };
                 let result = match op {
                     WitnessBuiltin::Add => a.checked_add(b),
@@ -596,21 +626,21 @@ impl<'a> Interpreter<'a> {
                     WitnessBuiltin::Mul => a.checked_mul(b),
                     WitnessBuiltin::Div => {
                         if b == 0 {
-                            return Err(runtime_error(span, "division by zero"));
+                            return Err(trap_runtime(span, "division by zero"));
                         }
                         a.checked_div(b)
                     }
                     WitnessBuiltin::Rem => {
                         if b == 0 {
-                            return Err(runtime_error(span, "remainder by zero"));
+                            return Err(trap_runtime(span, "remainder by zero"));
                         }
                         a.checked_rem(b)
                     }
-                    _ => return Err(internal_error(span)),
+                    _ => return Err(trap_internal(span)),
                 };
                 match result {
                     Some(n) => Ok(Value::Int(n)),
-                    None => Err(runtime_error(span, "integer overflow")),
+                    None => Err(trap_runtime(span, "integer overflow")),
                 }
             }
         }
@@ -623,11 +653,11 @@ impl<'a> Interpreter<'a> {
         rest_args: &[&Expr],
         span: Span,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         match target {
             WitnessTarget::Builtin(op) => {
                 if rest_args.len() != 1 {
-                    return Err(internal_error(span));
+                    return Err(trap_internal(span));
                 }
                 let left = self
                     .get_cloned_at(&first_place)
@@ -685,12 +715,12 @@ impl<'a> Interpreter<'a> {
         &mut self,
         expr: &Expr,
         scopes: &mut Vec<Scope>,
-    ) -> Result<PlaceRef, Diagnostic> {
+    ) -> Result<PlaceRef, Trap> {
         if let Some(place) = self.ensure_place(expr, None, scopes)? {
             if self.get_at(&place).is_some() {
                 return Ok(place);
             }
-            return Err(internal_error(expr_span(expr)));
+            return Err(trap_internal(expr_span(expr)));
         }
         let value = self.eval_expr(expr, None, scopes)?;
         Ok(self.alloc_temp(value))
@@ -723,25 +753,25 @@ impl<'a> Interpreter<'a> {
         take_at_slots(&mut self.slots, place.slot, &place.path)
     }
 
-    fn put_at(&mut self, place: &PlaceRef, value: Value) -> Result<(), Diagnostic> {
+    fn put_at(&mut self, place: &PlaceRef, value: Value) -> Result<(), Trap> {
         if place.path.is_empty() {
             if let Some(slot) = self.slots.get_mut(place.slot) {
                 *slot = Some(value);
                 return Ok(());
             }
-            return Err(internal_error(Span::new(0, 0)));
+            return Err(trap_internal(Span::new(0, 0)));
         }
         let Some(root) = self.slots.get_mut(place.slot) else {
-            return Err(internal_error(Span::new(0, 0)));
+            return Err(trap_internal(Span::new(0, 0)));
         };
         if put_into_option(root, &place.path, value) {
             Ok(())
         } else {
-            Err(internal_error(Span::new(0, 0)))
+            Err(trap_internal(Span::new(0, 0)))
         }
     }
 
-    fn drop_temps_since(&mut self, checkpoint: usize) -> Result<(), Diagnostic> {
+    fn drop_temps_since(&mut self, checkpoint: usize) -> Result<(), Trap> {
         while self.temps.len() > checkpoint {
             let id = self.temps.pop().unwrap();
             if let Some(value) = self.slots.get_mut(id).and_then(|s| s.take()) {
@@ -751,10 +781,10 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
-    fn pop_scope(&mut self, scopes: &mut Vec<Scope>) -> Result<(), Diagnostic> {
+    fn pop_scope(&mut self, scopes: &mut Vec<Scope>) -> Result<(), Trap> {
         let scope = match scopes.pop() {
             Some(s) => s,
-            None => return Err(internal_error(Span::new(0, 0))),
+            None => return Err(trap_internal(Span::new(0, 0))),
         };
         for id in scope.owned.into_iter().rev() {
             if let Some(value) = self.slots.get_mut(id).and_then(|s| s.take()) {
@@ -779,7 +809,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn drop_value(&mut self, value: Value) -> Result<(), Diagnostic> {
+    fn drop_value(&mut self, value: Value) -> Result<(), Trap> {
         match value {
             Value::Struct {
                 type_name,
@@ -814,7 +844,7 @@ impl<'a> Interpreter<'a> {
                             }
                             Ok(())
                         }
-                        _ => Err(internal_error(drop_fn.span)),
+                        _ => Err(trap_internal(drop_fn.span)),
                     }
                 } else {
                     for (_, field) in fields.into_iter().rev() {
@@ -860,7 +890,7 @@ impl<'a> Interpreter<'a> {
                             }
                             Ok(())
                         }
-                        _ => Err(internal_error(drop_fn.span)),
+                        _ => Err(trap_internal(drop_fn.span)),
                     }
                 } else {
                     for field in payload.into_iter().rev() {
@@ -945,7 +975,7 @@ impl<'a> Interpreter<'a> {
         expr: &Expr,
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Option<PlaceRef>, Diagnostic> {
+    ) -> Result<Option<PlaceRef>, Trap> {
         if let Some(place) = self.place_of_expr(expr, expected, scopes) {
             return Ok(Some(place));
         }
@@ -971,7 +1001,7 @@ impl<'a> Interpreter<'a> {
         field: &str,
         field_span: Span,
         scopes: &mut Vec<Scope>,
-    ) -> Result<PlaceRef, Diagnostic> {
+    ) -> Result<PlaceRef, Trap> {
         let mut base = match self.ensure_place(object, None, scopes)? {
             Some(place) => place,
             None => {
@@ -983,14 +1013,14 @@ impl<'a> Interpreter<'a> {
             Some(Value::Struct { fields, .. }) => fields.iter().position(|(name, _)| name == field),
             Some(Value::Moved { name }) => {
                 let name = name.clone();
-                return Err(runtime_error(
+                return Err(trap_runtime(
                     field_span,
                     &format!("use of moved value '{}'", name),
                 ));
             }
             None => {
                 let label = self.place_label(&base);
-                return Err(runtime_error(
+                return Err(trap_runtime(
                     field_span,
                     &format!("use of moved value '{}'", label),
                 ));
@@ -1007,7 +1037,7 @@ impl<'a> Interpreter<'a> {
         func: &'a Function,
         args: Vec<CallArg>,
         call_span: Span,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         self.call_function_with_type_args(func, args, call_span, HashMap::new())
     }
 
@@ -1017,12 +1047,12 @@ impl<'a> Interpreter<'a> {
         args: Vec<CallArg>,
         call_span: Span,
         type_args: HashMap<String, Type>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         if self.depth >= MAX_CALL_DEPTH {
-            return Err(runtime_error(func.span, "stack overflow"));
+            return Err(trap_runtime(func.span, "stack overflow"));
         }
         if func.params.len() != args.len() {
-            return Err(runtime_error(call_span, "wrong number of arguments"));
+            return Err(trap_runtime(call_span, "wrong number of arguments"));
         }
         let mut witnesses = HashMap::new();
         for p in &func.type_params {
@@ -1043,10 +1073,11 @@ impl<'a> Interpreter<'a> {
         });
         self.depth += 1;
         let resolved_ret = self.resolve_type(&func.ret);
-        let previous_ret = self.current_ret.replace(resolved_ret);
+        let previous_ret = self.current_ret.replace(resolved_ret.clone());
+        let saved_catches = std::mem::take(&mut self.catch_stack);
         let mut scopes: Vec<Scope> = Vec::new();
         let mut param_scope = Scope::new();
-        let mut setup_error: Option<Diagnostic> = None;
+        let mut setup_error: Option<Trap> = None;
         for (param, arg) in func.params.iter().zip(args.into_iter()) {
             let param_ty = self.resolve_type(&param.ty);
             match param.convention {
@@ -1054,7 +1085,7 @@ impl<'a> Interpreter<'a> {
                     let place = match arg {
                         CallArg::BorrowRead(place) => place,
                         _ => {
-                            setup_error = Some(internal_error(call_span));
+                            setup_error = Some(trap_internal(call_span));
                             break;
                         }
                     };
@@ -1073,7 +1104,7 @@ impl<'a> Interpreter<'a> {
                     let place = match arg {
                         CallArg::BorrowMut(place) => place,
                         _ => {
-                            setup_error = Some(internal_error(call_span));
+                            setup_error = Some(trap_internal(call_span));
                             break;
                         }
                     };
@@ -1092,7 +1123,7 @@ impl<'a> Interpreter<'a> {
                     let value = match arg {
                         CallArg::Owned(value) => value,
                         _ => {
-                            setup_error = Some(internal_error(call_span));
+                            setup_error = Some(trap_internal(call_span));
                             break;
                         }
                     };
@@ -1114,20 +1145,39 @@ impl<'a> Interpreter<'a> {
             scopes.push(param_scope);
             let body_result = self.exec_block(&func.body, &mut scopes);
             match body_result {
-                Ok(Flow::Return(value)) => match self.pop_scope(&mut scopes) {
-                    Ok(()) => Ok(value),
-                    Err(err) => Err(err),
-                },
-                Ok(Flow::Normal) => match self.pop_scope(&mut scopes) {
+                Ok(()) => match self.pop_scope(&mut scopes) {
                     Ok(()) => Ok(Value::Unit),
                     Err(err) => Err(err),
                 },
-                Err(err) => {
+                Err(Trap::Return(value)) => match self.pop_scope(&mut scopes) {
+                    Ok(()) => Ok(value),
+                    Err(err) => Err(err),
+                },
+                Err(Trap::Fail(error_value)) => {
+                    let wrapped =
+                        self.make_result_value(&resolved_ret, "Error", error_value, func.span);
+                    match wrapped {
+                        Ok(wrapped) => match self.pop_scope(&mut scopes) {
+                            Ok(()) => Ok(wrapped),
+                            Err(err) => Err(err),
+                        },
+                        Err(err) => {
+                            self.discard_scope(&mut scopes);
+                            Err(err)
+                        }
+                    }
+                }
+                Err(Trap::CatchReturn(_)) => {
+                    self.discard_scope(&mut scopes);
+                    Err(trap_internal(func.span))
+                }
+                Err(err @ Trap::Runtime(_)) => {
                     self.discard_scope(&mut scopes);
                     Err(err)
                 }
             }
         };
+        self.catch_stack = saved_catches;
         self.current_ret = previous_ret;
         self.depth -= 1;
         self.frames.pop();
@@ -1139,7 +1189,7 @@ impl<'a> Interpreter<'a> {
         builtin: Builtin,
         args: Vec<Value>,
         span: Span,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         let mut args = args.into_iter();
         match builtin {
             Builtin::PrintInt => match args.next() {
@@ -1147,21 +1197,21 @@ impl<'a> Interpreter<'a> {
                     self.output.push_str(&n.to_string());
                     Ok(Value::Unit)
                 }
-                _ => Err(internal_error(span)),
+                _ => Err(trap_internal(span)),
             },
             Builtin::PrintString => match args.next() {
                 Some(Value::Str(s)) => {
                     self.output.push_str(&s);
                     Ok(Value::Unit)
                 }
-                _ => Err(internal_error(span)),
+                _ => Err(trap_internal(span)),
             },
             Builtin::PrintBool => match args.next() {
                 Some(Value::Bool(b)) => {
                     self.output.push_str(if b { "true" } else { "false" });
                     Ok(Value::Unit)
                 }
-                _ => Err(internal_error(span)),
+                _ => Err(trap_internal(span)),
             },
             Builtin::Println => {
                 self.output.push('\n');
@@ -1170,7 +1220,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn exec_block(&mut self, block: &Block, scopes: &mut Vec<Scope>) -> Result<Flow, Diagnostic> {
+    fn exec_block(&mut self, block: &Block, scopes: &mut Vec<Scope>) -> Result<(), Trap> {
         self.exec_stmts_with_bindings(&block.stmts, scopes, Vec::new())
     }
 
@@ -1179,7 +1229,7 @@ impl<'a> Interpreter<'a> {
         stmts: &[Stmt],
         scopes: &mut Vec<Scope>,
         bindings: Vec<MatchBinding>,
-    ) -> Result<Flow, Diagnostic> {
+    ) -> Result<(), Trap> {
         scopes.push(Scope::new());
         for binding in bindings {
             let id = self.alloc_slot(Some(binding.value));
@@ -1207,14 +1257,10 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        let mut result = Ok(Flow::Normal);
+        let mut result: Result<(), Trap> = Ok(());
         for stmt in stmts {
             match self.exec_stmt(stmt, scopes) {
-                Ok(Flow::Return(value)) => {
-                    result = Ok(Flow::Return(value));
-                    break;
-                }
-                Ok(Flow::Normal) => {}
+                Ok(()) => {}
                 Err(err) => {
                     result = Err(err);
                     break;
@@ -1222,31 +1268,37 @@ impl<'a> Interpreter<'a> {
             }
         }
         match result {
-            Ok(flow) => {
+            Ok(()) => {
                 self.pop_scope(scopes)?;
-                Ok(flow)
+                Ok(())
+            }
+            Err(err @ Trap::Runtime(_)) => {
+                self.discard_scope(scopes);
+                Err(err)
             }
             Err(err) => {
-                self.discard_scope(scopes);
+                self.pop_scope(scopes)?;
                 Err(err)
             }
         }
     }
 
-    fn exec_stmt(&mut self, stmt: &Stmt, scopes: &mut Vec<Scope>) -> Result<Flow, Diagnostic> {
+    fn exec_stmt(&mut self, stmt: &Stmt, scopes: &mut Vec<Scope>) -> Result<(), Trap> {
         let checkpoint = self.temps.len();
-        let result = self.exec_stmt_inner(stmt, scopes);
-        if result.is_ok() {
-            self.drop_temps_since(checkpoint)?;
+        match self.exec_stmt_inner(stmt, scopes) {
+            Ok(()) => {
+                self.drop_temps_since(checkpoint)?;
+                Ok(())
+            }
+            Err(Trap::Runtime(diag)) => Err(Trap::Runtime(diag)),
+            Err(other) => {
+                self.drop_temps_since(checkpoint)?;
+                Err(other)
+            }
         }
-        result
     }
 
-    fn exec_stmt_inner(
-        &mut self,
-        stmt: &Stmt,
-        scopes: &mut Vec<Scope>,
-    ) -> Result<Flow, Diagnostic> {
+    fn exec_stmt_inner(&mut self, stmt: &Stmt, scopes: &mut Vec<Scope>) -> Result<(), Trap> {
         match stmt {
             Stmt::Let {
                 ty,
@@ -1277,10 +1329,10 @@ impl<'a> Interpreter<'a> {
                         let value = self.eval_owned_for_template(init, &template, scopes)?;
                         let final_ty = self.resolve_infer(&template);
                         if self.has_infer(&final_ty) {
-                            return Err(runtime_error(*span, "cannot infer type arguments"));
+                            return Err(trap_runtime(*span, "cannot infer type arguments"));
                         }
                         if params.len() != arity {
-                            return Err(internal_error(*span));
+                            return Err(trap_internal(*span));
                         }
                         (value, final_ty)
                     } else {
@@ -1301,7 +1353,7 @@ impl<'a> Interpreter<'a> {
                         ty: var_ty,
                     },
                 );
-                Ok(Flow::Normal)
+                Ok(())
             }
             Stmt::Assign {
                 target,
@@ -1315,17 +1367,66 @@ impl<'a> Interpreter<'a> {
                 }
                 self.put_at(&place, new_value)
                     .map_err(|_| internal_error(*span))?;
-                Ok(Flow::Normal)
+                Ok(())
             }
-            Stmt::Return { value, .. } => match value {
-                Some(expr) => {
-                    let ret = self.current_ret.clone();
-                    let expected = ret.as_ref().filter(|t| **t != Type::Void);
-                    let value = self.eval_owned_expr(expr, expected, scopes)?;
-                    Ok(Flow::Return(value))
+            Stmt::Fail { value, span } => {
+                let ret = self
+                    .current_ret
+                    .clone()
+                    .ok_or_else(|| trap_internal(*span))?;
+                let (_, error_ty) = self
+                    .result_parts_runtime(&ret)
+                    .ok_or_else(|| trap_internal(*span))?;
+                let error_value = self.eval_owned_expr(value, Some(&error_ty), scopes)?;
+                Err(Trap::Fail(error_value))
+            }
+            Stmt::Return { value, span } => {
+                if !self.catch_stack.is_empty() {
+                    let fallback_ty = self
+                        .catch_stack
+                        .last()
+                        .and_then(|frame| frame.fallback_ty.clone());
+                    let returned = match value {
+                        Some(expr) => self.eval_owned_expr(expr, fallback_ty.as_ref(), scopes)?,
+                        None => Value::Unit,
+                    };
+                    return Err(Trap::CatchReturn(returned));
                 }
-                None => Ok(Flow::Return(Value::Unit)),
-            },
+                let mode = self
+                    .info
+                    .return_modes
+                    .get(&span_key(*span))
+                    .copied()
+                    .unwrap_or(ReturnMode::Plain);
+                let returned = match value {
+                    Some(expr) => match mode {
+                        ReturnMode::Plain => {
+                            let ret = self.current_ret.clone();
+                            let expected = ret.as_ref().filter(|t| **t != Type::Void);
+                            self.eval_owned_expr(expr, expected, scopes)?
+                        }
+                        ReturnMode::ResultSuccess | ReturnMode::ResultError => {
+                            let ret = self
+                                .current_ret
+                                .clone()
+                                .ok_or_else(|| trap_internal(*span))?;
+                            let (ok_ty, error_ty) = self
+                                .result_parts_runtime(&ret)
+                                .ok_or_else(|| trap_internal(*span))?;
+                            let (variant, payload_ty) = if matches!(mode, ReturnMode::ResultSuccess)
+                            {
+                                ("Ok", ok_ty)
+                            } else {
+                                ("Error", error_ty)
+                            };
+                            let payload = self.eval_owned_expr(expr, Some(&payload_ty), scopes)?;
+                            self.make_result_value(&ret, variant, payload, *span)?
+                        }
+                    },
+                    None => Value::Unit,
+                };
+                Err(Trap::Return(returned))
+            }
             Stmt::If(ifstmt) => self.exec_if(ifstmt, scopes),
             Stmt::While { cond, body, span } => {
                 loop {
@@ -1333,18 +1434,15 @@ impl<'a> Interpreter<'a> {
                     let cond_value = self.eval_expr(cond, None, scopes)?;
                     let truthy = match cond_value {
                         Value::Bool(b) => b,
-                        _ => return Err(internal_error(*span)),
+                        _ => return Err(trap_internal(*span)),
                     };
                     self.drop_temps_since(checkpoint)?;
                     if !truthy {
                         break;
                     }
-                    match self.exec_block(body, scopes)? {
-                        Flow::Return(value) => return Ok(Flow::Return(value)),
-                        Flow::Normal => {}
-                    }
+                    self.exec_block(body, scopes)?;
                 }
-                Ok(Flow::Normal)
+                Ok(())
             }
             Stmt::Switch {
                 scrutinee, arms, ..
@@ -1353,16 +1451,12 @@ impl<'a> Interpreter<'a> {
             Stmt::Expr(expr) => {
                 let value = self.eval_expr(expr, None, scopes)?;
                 self.drop_value(value)?;
-                Ok(Flow::Normal)
+                Ok(())
             }
         }
     }
 
-    fn resolve_lvalue(
-        &self,
-        target: &LValue,
-        scopes: &[Scope],
-    ) -> Result<(PlaceRef, Type), Diagnostic> {
+    fn resolve_lvalue(&self, target: &LValue, scopes: &[Scope]) -> Result<(PlaceRef, Type), Trap> {
         let var = lookup_var_binding(scopes, &target.root).ok_or_else(|| {
             runtime_error(
                 target.root_span,
@@ -1370,13 +1464,13 @@ impl<'a> Interpreter<'a> {
             )
         })?;
         if matches!(var.binding, BindingRef::Borrowed { mutable: false, .. }) {
-            return Err(internal_error(target.span));
+            return Err(trap_internal(target.span));
         }
         let mut place = Self::place_of_binding(&var.binding);
         let mut ty = var.ty.clone();
         for step in &target.fields {
             let Some((_, args, decl)) = self.struct_parts(&ty) else {
-                return Err(internal_error(step.span));
+                return Err(trap_internal(step.span));
             };
             let map = self.subst_map_for(&decl.type_params, &args);
             let Some((index, field)) = decl
@@ -1385,7 +1479,7 @@ impl<'a> Interpreter<'a> {
                 .enumerate()
                 .find(|(_, f)| f.name == step.name)
             else {
-                return Err(internal_error(step.span));
+                return Err(trap_internal(step.span));
             };
             place.path.push(PlaceStep::Field(index));
             ty = subst_type_runtime(&field.ty, &map);
@@ -1393,13 +1487,13 @@ impl<'a> Interpreter<'a> {
         Ok((place, ty))
     }
 
-    fn exec_if(&mut self, ifstmt: &IfStmt, scopes: &mut Vec<Scope>) -> Result<Flow, Diagnostic> {
+    fn exec_if(&mut self, ifstmt: &IfStmt, scopes: &mut Vec<Scope>) -> Result<(), Trap> {
         match &ifstmt.cond {
             IfCond::Expr(cond) => {
                 let cond_value = self.eval_expr(cond, None, scopes)?;
                 let truthy = match cond_value {
                     Value::Bool(b) => b,
-                    _ => return Err(internal_error(ifstmt.span)),
+                    _ => return Err(trap_internal(ifstmt.span)),
                 };
                 if truthy {
                     self.exec_block(&ifstmt.then_block, scopes)
@@ -1423,11 +1517,11 @@ impl<'a> Interpreter<'a> {
         &mut self,
         else_branch: &Option<ElseBranch>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Flow, Diagnostic> {
+    ) -> Result<(), Trap> {
         match else_branch {
             Some(ElseBranch::Else(block)) => self.exec_block(block, scopes),
             Some(ElseBranch::ElseIf(inner)) => self.exec_if(inner, scopes),
-            None => Ok(Flow::Normal),
+            None => Ok(()),
         }
     }
 
@@ -1435,10 +1529,10 @@ impl<'a> Interpreter<'a> {
         &mut self,
         expr: &Expr,
         scopes: &mut Vec<Scope>,
-    ) -> Result<PlaceRef, Diagnostic> {
+    ) -> Result<PlaceRef, Trap> {
         if let Some(place) = self.ensure_place(expr, None, scopes)? {
             if self.get_at(&place).is_none() {
-                return Err(internal_error(expr_span(expr)));
+                return Err(trap_internal(expr_span(expr)));
             }
             return Ok(place);
         }
@@ -1451,7 +1545,7 @@ impl<'a> Interpreter<'a> {
         scrutinee: &Expr,
         arms: &[SwitchArm],
         scopes: &mut Vec<Scope>,
-    ) -> Result<Flow, Diagnostic> {
+    ) -> Result<(), Trap> {
         let place = self.eval_scrutinee_place(scrutinee, scopes)?;
         let mut default_arm: Option<&SwitchArm> = None;
         for arm in arms {
@@ -1470,7 +1564,7 @@ impl<'a> Interpreter<'a> {
         if let Some(arm) = default_arm {
             return self.exec_stmts_with_bindings(&arm.body, scopes, Vec::new());
         }
-        Ok(Flow::Normal)
+        Ok(())
     }
 
     fn match_pattern(
@@ -1478,7 +1572,7 @@ impl<'a> Interpreter<'a> {
         pattern: &Pattern,
         place: &PlaceRef,
         scopes: &[Scope],
-    ) -> Result<Option<Vec<MatchBinding>>, Diagnostic> {
+    ) -> Result<Option<Vec<MatchBinding>>, Trap> {
         let snapshot = self
             .get_at(place)
             .cloned()
@@ -1533,7 +1627,7 @@ impl<'a> Interpreter<'a> {
                     payload,
                 } = &snapshot
                 else {
-                    return Err(internal_error(pattern.span));
+                    return Err(trap_internal(pattern.span));
                 };
                 if let Some((qualified, _)) = enum_name {
                     if qualified != type_name {
@@ -1554,7 +1648,7 @@ impl<'a> Interpreter<'a> {
                     .find(|v| v.name == *variant)
                     .ok_or_else(|| internal_error(pattern.span))?;
                 if payload.len() != bindings.len() || bindings.len() != variant_decl.fields.len() {
-                    return Err(internal_error(pattern.span));
+                    return Err(trap_internal(pattern.span));
                 }
                 let map = self.subst_map_for(&decl.type_params, type_args);
                 let mut out = Vec::with_capacity(bindings.len());
@@ -1603,7 +1697,7 @@ impl<'a> Interpreter<'a> {
         expr: &Expr,
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         let resolved = expected.map(|t| self.resolve_type(t));
         if let Some(ty) = &resolved {
             if !self.is_copyable(ty) {
@@ -1618,7 +1712,7 @@ impl<'a> Interpreter<'a> {
         expr: &Expr,
         template: &Type,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         let resolved = self.resolve_infer(template);
         if self.has_infer(&resolved) {
             if let Some(place) = self.ensure_place(expr, None, scopes)? {
@@ -1652,14 +1746,123 @@ impl<'a> Interpreter<'a> {
         expr: &Expr,
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         let resolved = expected.map(|t| self.resolve_type(t));
         if let Some(place) = self.ensure_place(expr, resolved.as_ref(), scopes)? {
             return self
                 .take_at(&place)
-                .ok_or_else(|| internal_error(expr_span(expr)));
+                .ok_or_else(|| trap_internal(expr_span(expr)));
         }
         self.eval_expr(expr, resolved.as_ref(), scopes)
+    }
+
+    fn result_parts_runtime(&self, ty: &Type) -> Option<(Type, Type)> {
+        let resolved = self.resolve_type(ty);
+        match resolved {
+            Type::Generic { name, args } if name == "Result" && args.len() == 2 => {
+                Some((args[0].clone(), args[1].clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn make_result_value(
+        &self,
+        ret_ty: &Type,
+        variant: &str,
+        payload: Value,
+        span: Span,
+    ) -> Result<Value, Trap> {
+        let Some((ok_ty, error_ty)) = self.result_parts_runtime(ret_ty) else {
+            return Err(trap_internal(span));
+        };
+        Ok(Value::Enum {
+            type_name: "Result".to_string(),
+            type_args: vec![ok_ty, error_ty],
+            variant: variant.to_string(),
+            payload: vec![Some(payload)],
+        })
+    }
+
+    fn split_result_value(value: Value, span: Span) -> Result<ResultPayload, Trap> {
+        match value {
+            Value::Enum {
+                type_name,
+                variant,
+                mut payload,
+                ..
+            } if type_name == "Result" && payload.len() == 1 => {
+                let inner = payload
+                    .pop()
+                    .and_then(|value| value)
+                    .ok_or_else(|| trap_internal(span))?;
+                match variant.as_str() {
+                    "Ok" => Ok(ResultPayload::Ok(inner)),
+                    "Error" => Ok(ResultPayload::Error(inner)),
+                    _ => Err(trap_internal(span)),
+                }
+            }
+            _ => Err(trap_internal(span)),
+        }
+    }
+
+    fn eval_try(
+        &mut self,
+        expr: &Expr,
+        span: Span,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<Value, Trap> {
+        let Expr::Try {
+            expr: operand,
+            catch,
+            ..
+        } = expr
+        else {
+            return Err(trap_internal(span));
+        };
+        let Some(info) = self.info.try_infos.get(&span_key(span)).cloned() else {
+            return Err(trap_internal(span));
+        };
+        let operand_ty = self.resolve_type(&info.operand_ty);
+        let success_ty = self.resolve_type(&info.success_ty);
+        let error_ty = self.resolve_type(&info.error_ty);
+        let operand_value = self.eval_owned_expr(operand, Some(&operand_ty), scopes)?;
+        match Self::split_result_value(operand_value, span)? {
+            ResultPayload::Ok(value) => Ok(value),
+            ResultPayload::Error(error) => match catch {
+                None => Err(Trap::Fail(error)),
+                Some(clause) => {
+                    let fallback_ty = if info.used { Some(success_ty) } else { None };
+                    self.catch_stack.push(CatchRuntime { fallback_ty });
+                    let binding = MatchBinding {
+                        name: clause.binder.clone(),
+                        value: error,
+                        ty: error_ty,
+                        mode: BindingMode::Owned,
+                    };
+                    let body_result =
+                        self.exec_stmts_with_bindings(&clause.body.stmts, scopes, vec![binding]);
+                    self.catch_stack.pop();
+                    match body_result {
+                        Ok(()) => {
+                            if info.used {
+                                Err(trap_internal(span))
+                            } else {
+                                Ok(Value::Unit)
+                            }
+                        }
+                        Err(Trap::CatchReturn(value)) => {
+                            if info.used {
+                                Ok(value)
+                            } else {
+                                Ok(Value::Unit)
+                            }
+                        }
+                        Err(other) => Err(other),
+                    }
+                }
+            },
+        }
     }
 
     fn eval_variant(
@@ -1670,9 +1873,9 @@ impl<'a> Interpreter<'a> {
         span: Span,
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         if args.len() != variant.fields.len() {
-            return Err(internal_error(span));
+            return Err(trap_internal(span));
         }
         let decl = self
             .enums
@@ -1697,17 +1900,23 @@ impl<'a> Interpreter<'a> {
             }
         }
         let map = self.subst_map_for(&decl.type_params, &type_args);
-        let mut payload = Vec::with_capacity(args.len());
+        let mut payload_places = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             let ty = subst_type_runtime(&variant.fields[i].ty, &map);
-            payload.push(Some(self.eval_owned_for_template(arg, &ty, scopes)?));
+            let value = self.eval_owned_for_template(arg, &ty, scopes)?;
+            payload_places.push(self.alloc_temp(value));
         }
         let resolved_args: Vec<Type> = type_args.iter().map(|t| self.resolve_infer(t)).collect();
         if !decl.type_params.is_empty()
             && resolved_args.iter().any(|t| self.has_infer(t))
             && !template_from_expected
         {
-            return Err(runtime_error(span, "cannot infer type arguments"));
+            return Err(trap_runtime(span, "cannot infer type arguments"));
+        }
+        let mut payload = Vec::with_capacity(payload_places.len());
+        for place in payload_places {
+            let value = self.take_at(&place).ok_or_else(|| trap_internal(span))?;
+            payload.push(Some(value));
         }
         Ok(Value::Enum {
             type_name: enum_name.to_string(),
@@ -1722,7 +1931,7 @@ impl<'a> Interpreter<'a> {
         expr: &Expr,
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         let resolved = expected.map(|t| self.resolve_type(t));
         let expected = resolved.as_ref();
         match expr {
@@ -1778,7 +1987,7 @@ impl<'a> Interpreter<'a> {
                         scopes,
                     );
                 }
-                Err(internal_error(*span))
+                Err(trap_internal(*span))
             }
             Expr::StructLiteral {
                 type_name,
@@ -1801,6 +2010,7 @@ impl<'a> Interpreter<'a> {
                 scopes,
             ),
             Expr::Call { name, args, span } => self.eval_call(name, args, *span, expected, scopes),
+            Expr::Try { span, .. } => self.eval_try(expr, *span, scopes),
         }
     }
 
@@ -1810,12 +2020,12 @@ impl<'a> Interpreter<'a> {
         span: Span,
         expected: Option<&Type>,
         scopes: &[Scope],
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         if let Some(exp) = expected {
             if let Some((enum_name, exp_args, decl)) = self.enum_parts(exp) {
                 if let Some(variant) = decl.variants.iter().find(|v| v.name == name) {
                     if !variant.fields.is_empty() {
-                        return Err(internal_error(span));
+                        return Err(trap_internal(span));
                     }
                     let type_args: Vec<Type> =
                         exp_args.iter().map(|t| self.resolve_infer(t)).collect();
@@ -1832,12 +2042,12 @@ impl<'a> Interpreter<'a> {
             .ok_or_else(|| runtime_error(span, &format!("undefined variable '{}'", name)))?;
         let place = Self::place_of_binding(&var.binding);
         match self.get_cloned_at(&place) {
-            Some(Value::Moved { name }) => Err(runtime_error(
+            Some(Value::Moved { name }) => Err(trap_runtime(
                 span,
                 &format!("use of moved value '{}'", name),
             )),
             Some(value) => Ok(value),
-            None => Err(runtime_error(
+            None => Err(trap_runtime(
                 span,
                 &format!("use of moved value '{}'", name),
             )),
@@ -1850,15 +2060,15 @@ impl<'a> Interpreter<'a> {
         expr: &Expr,
         span: Span,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         let value = self.eval_expr(expr, None, scopes)?;
         match (op, value) {
             (UnaryOp::Neg, Value::Int(n)) => match n.checked_neg() {
                 Some(v) => Ok(Value::Int(v)),
-                None => Err(runtime_error(span, "integer overflow")),
+                None => Err(trap_runtime(span, "integer overflow")),
             },
             (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-            _ => Err(internal_error(span)),
+            _ => Err(trap_internal(span)),
         }
     }
 
@@ -1869,12 +2079,12 @@ impl<'a> Interpreter<'a> {
         right: &Expr,
         span: Span,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         if matches!(op, BinaryOp::And) {
             let left_value = self.eval_expr(left, None, scopes)?;
             let left_bool = match left_value {
                 Value::Bool(b) => b,
-                _ => return Err(internal_error(span)),
+                _ => return Err(trap_internal(span)),
             };
             if !left_bool {
                 return Ok(Value::Bool(false));
@@ -1882,14 +2092,14 @@ impl<'a> Interpreter<'a> {
             let right_value = self.eval_expr(right, None, scopes)?;
             return match right_value {
                 Value::Bool(b) => Ok(Value::Bool(b)),
-                _ => Err(internal_error(span)),
+                _ => Err(trap_internal(span)),
             };
         }
         if matches!(op, BinaryOp::Or) {
             let left_value = self.eval_expr(left, None, scopes)?;
             let left_bool = match left_value {
                 Value::Bool(b) => b,
-                _ => return Err(internal_error(span)),
+                _ => return Err(trap_internal(span)),
             };
             if left_bool {
                 return Ok(Value::Bool(true));
@@ -1897,7 +2107,7 @@ impl<'a> Interpreter<'a> {
             let right_value = self.eval_expr(right, None, scopes)?;
             return match right_value {
                 Value::Bool(b) => Ok(Value::Bool(b)),
-                _ => Err(internal_error(span)),
+                _ => Err(trap_internal(span)),
             };
         }
         let left_place = self.eval_operand_place(left, scopes)?;
@@ -1926,7 +2136,7 @@ impl<'a> Interpreter<'a> {
             return self.eval_primitive_binary(op, left_value, right_value, span);
         }
         let Some((_, method)) = operator_interface_runtime(op) else {
-            return Err(internal_error(span));
+            return Err(trap_internal(span));
         };
         let expected_ret = match op {
             BinaryOp::Eq
@@ -1968,7 +2178,7 @@ impl<'a> Interpreter<'a> {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
                 self.invoke_operator_binary(&target, left_place, right_place, span, scopes)
             }
-            BinaryOp::And | BinaryOp::Or => Err(internal_error(span)),
+            BinaryOp::And | BinaryOp::Or => Err(trap_internal(span)),
         }
     }
 
@@ -1978,14 +2188,14 @@ impl<'a> Interpreter<'a> {
         left_value: Value,
         right_value: Value,
         span: Span,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         match op {
             BinaryOp::Eq => Ok(Value::Bool(values_equal(&left_value, &right_value))),
             BinaryOp::Ne => Ok(Value::Bool(!values_equal(&left_value, &right_value))),
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
                 let (a, b) = match (&left_value, &right_value) {
                     (Value::Int(a), Value::Int(b)) => (*a, *b),
-                    _ => return Err(internal_error(span)),
+                    _ => return Err(trap_internal(span)),
                 };
                 let result = match op {
                     BinaryOp::Add => a.checked_add(b),
@@ -1993,38 +2203,38 @@ impl<'a> Interpreter<'a> {
                     BinaryOp::Mul => a.checked_mul(b),
                     BinaryOp::Div => {
                         if b == 0 {
-                            return Err(runtime_error(span, "division by zero"));
+                            return Err(trap_runtime(span, "division by zero"));
                         }
                         a.checked_div(b)
                     }
                     BinaryOp::Rem => {
                         if b == 0 {
-                            return Err(runtime_error(span, "remainder by zero"));
+                            return Err(trap_runtime(span, "remainder by zero"));
                         }
                         a.checked_rem(b)
                     }
-                    _ => return Err(internal_error(span)),
+                    _ => return Err(trap_internal(span)),
                 };
                 match result {
                     Some(n) => Ok(Value::Int(n)),
-                    None => Err(runtime_error(span, "integer overflow")),
+                    None => Err(trap_runtime(span, "integer overflow")),
                 }
             }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                 let (a, b) = match (&left_value, &right_value) {
                     (Value::Int(a), Value::Int(b)) => (*a, *b),
-                    _ => return Err(internal_error(span)),
+                    _ => return Err(trap_internal(span)),
                 };
                 let result = match op {
                     BinaryOp::Lt => a < b,
                     BinaryOp::Le => a <= b,
                     BinaryOp::Gt => a > b,
                     BinaryOp::Ge => a >= b,
-                    _ => return Err(internal_error(span)),
+                    _ => return Err(trap_internal(span)),
                 };
                 Ok(Value::Bool(result))
             }
-            BinaryOp::And | BinaryOp::Or => Err(internal_error(span)),
+            BinaryOp::And | BinaryOp::Or => Err(trap_internal(span)),
         }
     }
 
@@ -2035,7 +2245,7 @@ impl<'a> Interpreter<'a> {
         right_place: PlaceRef,
         span: Span,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         match target {
             WitnessTarget::Builtin(op) => {
                 let left = self
@@ -2052,7 +2262,7 @@ impl<'a> Interpreter<'a> {
                     .get(name.as_str())
                     .ok_or_else(|| internal_error(span))?;
                 if func.params.len() != 2 {
-                    return Err(internal_error(span));
+                    return Err(trap_internal(span));
                 }
                 let mut call_args = Vec::with_capacity(2);
                 for (i, param) in func.params.iter().enumerate() {
@@ -2083,12 +2293,12 @@ impl<'a> Interpreter<'a> {
         field_span: Span,
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         if let Expr::Ident(base_name, _) = object {
             if let Some(decl) = self.enums.get(base_name.as_str()).copied() {
                 if let Some(variant) = decl.variants.iter().find(|v| v.name == field) {
                     if !variant.fields.is_empty() {
-                        return Err(internal_error(field_span));
+                        return Err(trap_internal(field_span));
                     }
                     return self.eval_variant(
                         base_name,
@@ -2099,20 +2309,20 @@ impl<'a> Interpreter<'a> {
                         scopes,
                     );
                 }
-                return Err(internal_error(field_span));
+                return Err(trap_internal(field_span));
             }
             if self.structs.contains_key(base_name.as_str()) {
-                return Err(internal_error(field_span));
+                return Err(trap_internal(field_span));
             }
         }
         let place = self.ensure_field_place(object, field, field_span, scopes)?;
         match self.get_cloned_at(&place) {
-            Some(Value::Moved { name }) => Err(runtime_error(
+            Some(Value::Moved { name }) => Err(trap_runtime(
                 field_span,
                 &format!("use of moved value '{}'", name),
             )),
             Some(value) => Ok(value),
-            None => Err(runtime_error(
+            None => Err(trap_runtime(
                 field_span,
                 &format!("use of moved value '{}'", field),
             )),
@@ -2126,12 +2336,12 @@ impl<'a> Interpreter<'a> {
         span: Span,
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         let struct_name = match type_name {
             Some((name, _)) => name.clone(),
             None => match expected.and_then(|ty| self.struct_parts(ty)) {
                 Some((name, _, _)) => name,
-                None => return Err(internal_error(span)),
+                None => return Err(trap_internal(span)),
             },
         };
         let decl = self
@@ -2157,7 +2367,7 @@ impl<'a> Interpreter<'a> {
             }
         }
         let map = self.subst_map_for(&decl.type_params, &type_args);
-        let mut provided: HashMap<String, Value> = HashMap::new();
+        let mut provided: HashMap<String, PlaceRef> = HashMap::new();
         match fields {
             StructLiteralFields::Positional(values) => {
                 for (i, value_expr) in values.iter().enumerate() {
@@ -2165,7 +2375,8 @@ impl<'a> Interpreter<'a> {
                     let ty = subst_type_runtime(&field.ty, &map);
                     let name = field.name.clone();
                     let value = self.eval_owned_for_template(value_expr, &ty, scopes)?;
-                    provided.insert(name, value);
+                    let place = self.alloc_temp(value);
+                    provided.insert(name, place);
                 }
             }
             StructLiteralFields::Named(named) => {
@@ -2178,7 +2389,8 @@ impl<'a> Interpreter<'a> {
                     let ty = subst_type_runtime(&field.ty, &map);
                     let name = field.name.clone();
                     let value = self.eval_owned_for_template(&named_field.value, &ty, scopes)?;
-                    provided.insert(name, value);
+                    let place = self.alloc_temp(value);
+                    provided.insert(name, place);
                 }
             }
         }
@@ -2186,7 +2398,7 @@ impl<'a> Interpreter<'a> {
         for field in &decl.fields {
             let ty = subst_type_runtime(&field.ty, &map);
             let value = match provided.remove(&field.name) {
-                Some(value) => value,
+                Some(place) => self.take_at(&place).ok_or_else(|| trap_internal(span))?,
                 None => match &field.default {
                     Some(default_expr) => {
                         let const_value =
@@ -2197,7 +2409,7 @@ impl<'a> Interpreter<'a> {
                         }
                         value
                     }
-                    None => return Err(internal_error(span)),
+                    None => return Err(trap_internal(span)),
                 },
             };
             out_fields.push((field.name.clone(), Some(value)));
@@ -2207,7 +2419,7 @@ impl<'a> Interpreter<'a> {
             && resolved_args.iter().any(|t| self.has_infer(t))
             && !template_from_expected
         {
-            return Err(runtime_error(span, "cannot infer type arguments"));
+            return Err(trap_runtime(span, "cannot infer type arguments"));
         }
         Ok(Value::Struct {
             type_name: struct_name,
@@ -2223,7 +2435,7 @@ impl<'a> Interpreter<'a> {
         span: Span,
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         if let Some(exp) = expected {
             if let Some((enum_name, _, decl)) = self.enum_parts(exp) {
                 if let Some(variant) = decl.variants.iter().find(|v| v.name == name) {
@@ -2274,7 +2486,7 @@ impl<'a> Interpreter<'a> {
                 }
                 return self.call_builtin(sig.builtin, values, span);
             } else {
-                return Err(runtime_error(
+                return Err(trap_runtime(
                     span,
                     &format!("undefined function '{}'", name),
                 ));
@@ -2297,7 +2509,7 @@ impl<'a> Interpreter<'a> {
             }
             return self.call_builtin(builtin, values, span);
         }
-        Err(runtime_error(
+        Err(trap_runtime(
             span,
             &format!("undefined function '{}'", name),
         ))
@@ -2312,7 +2524,7 @@ impl<'a> Interpreter<'a> {
         span: Span,
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         let (first_place, target, preevaluated) =
             self.prepare_first_arg_for_witness(receiver, method, scopes)?;
         if let Some(target) = target {
@@ -2326,7 +2538,7 @@ impl<'a> Interpreter<'a> {
             );
         }
         let Some(func) = self.functions.get(method).copied() else {
-            return Err(runtime_error(
+            return Err(trap_runtime(
                 method_span,
                 &format!("undefined function '{}'", method),
             ));
@@ -2366,9 +2578,9 @@ impl<'a> Interpreter<'a> {
         span: Span,
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, Trap> {
         if func.params.len() != args.len() {
-            return Err(runtime_error(span, "wrong number of arguments"));
+            return Err(trap_runtime(span, "wrong number of arguments"));
         }
         let mut param_map: HashMap<String, Type> = HashMap::new();
         for p in &func.type_params {
@@ -2388,6 +2600,7 @@ impl<'a> Interpreter<'a> {
         }
         let temp_checkpoint = self.temps.len();
         let mut call_args = Vec::with_capacity(args.len());
+        let mut owned_temps: Vec<(usize, PlaceRef)> = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let param_ty = self.resolve_infer(&inst_params[i].0);
             let convention = inst_params[i].1;
@@ -2438,30 +2651,33 @@ impl<'a> Interpreter<'a> {
                     call_args.push(CallArg::BorrowMut(place));
                 }
                 ParamConvention::Take => {
-                    if let Some(place) = self.ensure_place(arg, place_expected, scopes)? {
-                        if self.has_infer(&param_ty) {
-                            let actual_ty = {
-                                let value = self
-                                    .get_at(&place)
-                                    .ok_or_else(|| internal_error(expr_span(arg)))?;
-                                Self::runtime_type_of_value(value)
-                                    .ok_or_else(|| internal_error(expr_span(arg)))?
-                            };
-                            let _ = self.unify_types(&param_ty, &actual_ty);
-                        }
-                        let value = self
-                            .take_at(&place)
-                            .ok_or_else(|| internal_error(expr_span(arg)))?;
-                        call_args.push(CallArg::Owned(value));
-                    } else {
-                        let value = self.eval_expr(arg, place_expected, scopes)?;
-                        if self.has_infer(&param_ty) {
-                            if let Some(actual_ty) = Self::runtime_type_of_value(&value) {
+                    let value =
+                        if let Some(place) = self.ensure_place(arg, place_expected, scopes)? {
+                            if self.has_infer(&param_ty) {
+                                let actual_ty = {
+                                    let value = self
+                                        .get_at(&place)
+                                        .ok_or_else(|| internal_error(expr_span(arg)))?;
+                                    Self::runtime_type_of_value(value)
+                                        .ok_or_else(|| internal_error(expr_span(arg)))?
+                                };
                                 let _ = self.unify_types(&param_ty, &actual_ty);
                             }
-                        }
-                        call_args.push(CallArg::Owned(value));
-                    }
+                            self.take_at(&place)
+                                .ok_or_else(|| internal_error(expr_span(arg)))?
+                        } else {
+                            let value = self.eval_expr(arg, place_expected, scopes)?;
+                            if self.has_infer(&param_ty) {
+                                if let Some(actual_ty) = Self::runtime_type_of_value(&value) {
+                                    let _ = self.unify_types(&param_ty, &actual_ty);
+                                }
+                            }
+                            value
+                        };
+                    let place = self.alloc_temp(value);
+                    let index = call_args.len();
+                    call_args.push(CallArg::Owned(Value::Unit));
+                    owned_temps.push((index, place));
                 }
             }
         }
@@ -2474,7 +2690,7 @@ impl<'a> Interpreter<'a> {
             })
             .collect();
         if resolved_args.iter().any(|t| self.has_infer(t)) {
-            return Err(runtime_error(span, "cannot infer type arguments"));
+            return Err(trap_runtime(span, "cannot infer type arguments"));
         }
         let env: HashMap<String, Type> = func
             .type_params
@@ -2482,12 +2698,6 @@ impl<'a> Interpreter<'a> {
             .zip(resolved_args.into_iter())
             .map(|(p, t)| (p.name.clone(), t))
             .collect();
-        for arg in call_args.iter_mut() {
-            if let CallArg::Owned(value) = arg {
-                let old = std::mem::replace(value, Value::Unit);
-                *value = self.resolve_value_infer(old);
-            }
-        }
         for idx in temp_checkpoint..self.temps.len() {
             let id = self.temps[idx];
             let old = self.slots.get_mut(id).and_then(|s| s.take());
@@ -2495,6 +2705,10 @@ impl<'a> Interpreter<'a> {
                 let new = self.resolve_value_infer(old);
                 self.slots[id] = Some(new);
             }
+        }
+        for (index, place) in owned_temps {
+            let value = self.take_at(&place).ok_or_else(|| trap_internal(span))?;
+            call_args[index] = CallArg::Owned(value);
         }
         self.call_function_with_type_args(func, call_args, span, env)
     }
@@ -2505,7 +2719,7 @@ impl<'a> Interpreter<'a> {
         args: &[&Expr],
         span: Span,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Vec<CallArg>, Diagnostic> {
+    ) -> Result<Vec<CallArg>, Trap> {
         self.prepare_call_args_with_types(func, &HashMap::new(), args, span, scopes)
     }
 
@@ -2516,9 +2730,9 @@ impl<'a> Interpreter<'a> {
         args: &[&Expr],
         span: Span,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Vec<CallArg>, Diagnostic> {
+    ) -> Result<Vec<CallArg>, Trap> {
         if func.params.len() != args.len() {
-            return Err(runtime_error(span, "wrong number of arguments"));
+            return Err(trap_runtime(span, "wrong number of arguments"));
         }
         let param_types: Vec<Type> = func
             .params
@@ -2529,6 +2743,7 @@ impl<'a> Interpreter<'a> {
             })
             .collect();
         let mut out = Vec::with_capacity(args.len());
+        let mut owned_temps: Vec<(usize, PlaceRef)> = Vec::new();
         for ((param, arg), param_ty) in func.params.iter().zip(args.iter()).zip(param_types.iter())
         {
             match param.convention {
@@ -2548,17 +2763,23 @@ impl<'a> Interpreter<'a> {
                     out.push(CallArg::BorrowMut(place));
                 }
                 ParamConvention::Take => {
-                    if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
-                        let value = self
-                            .take_at(&place)
-                            .ok_or_else(|| internal_error(expr_span(arg)))?;
-                        out.push(CallArg::Owned(value));
-                    } else {
-                        let value = self.eval_expr(arg, Some(param_ty), scopes)?;
-                        out.push(CallArg::Owned(value));
-                    }
+                    let value =
+                        if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
+                            self.take_at(&place)
+                                .ok_or_else(|| internal_error(expr_span(arg)))?
+                        } else {
+                            self.eval_expr(arg, Some(param_ty), scopes)?
+                        };
+                    let place = self.alloc_temp(value);
+                    let index = out.len();
+                    out.push(CallArg::Owned(Value::Unit));
+                    owned_temps.push((index, place));
                 }
             }
+        }
+        for (index, place) in owned_temps {
+            let value = self.take_at(&place).ok_or_else(|| trap_internal(span))?;
+            out[index] = CallArg::Owned(value);
         }
         Ok(out)
     }
@@ -2571,9 +2792,9 @@ impl<'a> Interpreter<'a> {
         rest_args: &[&Expr],
         span: Span,
         scopes: &mut Vec<Scope>,
-    ) -> Result<Vec<CallArg>, Diagnostic> {
+    ) -> Result<Vec<CallArg>, Trap> {
         if func.params.len() != rest_args.len() + 1 {
-            return Err(runtime_error(span, "wrong number of arguments"));
+            return Err(trap_runtime(span, "wrong number of arguments"));
         }
         let param_types: Vec<Type> = func
             .params
@@ -2584,6 +2805,7 @@ impl<'a> Interpreter<'a> {
             })
             .collect();
         let mut out = Vec::with_capacity(func.params.len());
+        let mut owned_temps: Vec<(usize, PlaceRef)> = Vec::new();
         let first_param = &func.params[0];
         match first_param.convention {
             ParamConvention::ReadOnly => out.push(CallArg::BorrowRead(first_place)),
@@ -2591,8 +2813,10 @@ impl<'a> Interpreter<'a> {
             ParamConvention::Take => {
                 let value = self
                     .take_at(&first_place)
-                    .ok_or_else(|| internal_error(span))?;
-                out.push(CallArg::Owned(value));
+                    .ok_or_else(|| trap_internal(span))?;
+                let place = self.alloc_temp(value);
+                out.push(CallArg::Owned(Value::Unit));
+                owned_temps.push((0, place));
             }
         }
         for ((param, arg), param_ty) in func
@@ -2615,30 +2839,36 @@ impl<'a> Interpreter<'a> {
                 ParamConvention::Inout => {
                     let place = self
                         .ensure_place(arg, Some(param_ty), scopes)?
-                        .ok_or_else(|| internal_error(expr_span(arg)))?;
+                        .ok_or_else(|| trap_internal(expr_span(arg)))?;
                     out.push(CallArg::BorrowMut(place));
                 }
                 ParamConvention::Take => {
-                    if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
-                        let value = self
-                            .take_at(&place)
-                            .ok_or_else(|| internal_error(expr_span(arg)))?;
-                        out.push(CallArg::Owned(value));
-                    } else {
-                        let value = self.eval_expr(arg, Some(param_ty), scopes)?;
-                        out.push(CallArg::Owned(value));
-                    }
+                    let value =
+                        if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
+                            self.take_at(&place)
+                                .ok_or_else(|| internal_error(expr_span(arg)))?
+                        } else {
+                            self.eval_expr(arg, Some(param_ty), scopes)?
+                        };
+                    let place = self.alloc_temp(value);
+                    let index = out.len();
+                    out.push(CallArg::Owned(Value::Unit));
+                    owned_temps.push((index, place));
                 }
             }
+        }
+        for (index, place) in owned_temps {
+            let value = self.take_at(&place).ok_or_else(|| trap_internal(span))?;
+            out[index] = CallArg::Owned(value);
         }
         Ok(out)
     }
 }
 
-fn as_bool(value: Value, span: Span) -> Result<bool, Diagnostic> {
+fn as_bool(value: Value, span: Span) -> Result<bool, Trap> {
     match value {
         Value::Bool(b) => Ok(b),
-        _ => Err(internal_error(span)),
+        _ => Err(trap_internal(span)),
     }
 }
 
@@ -2880,12 +3110,31 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
+fn span_key(span: Span) -> (usize, usize) {
+    (span.start, span.end)
+}
+
 fn runtime_error(span: Span, message: &str) -> Diagnostic {
     Diagnostic::new(span, format!("runtime error: {}", message))
 }
 
+fn trap_runtime(span: Span, message: &str) -> Trap {
+    Trap::Runtime(runtime_error(span, message))
+}
+
 fn internal_error(span: Span) -> Diagnostic {
     runtime_error(span, "internal type mismatch")
+}
+
+fn trap_internal(span: Span) -> Trap {
+    Trap::Runtime(internal_error(span))
+}
+
+fn trap_to_diagnostic(trap: Trap) -> Diagnostic {
+    match trap {
+        Trap::Runtime(diag) => diag,
+        _ => internal_error(Span::new(0, 0)),
+    }
 }
 
 fn expr_span(expr: &Expr) -> Span {
@@ -2900,29 +3149,23 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::Field { span, .. }
         | Expr::QualifiedCall { span, .. }
         | Expr::StructLiteral { span, .. }
-        | Expr::MethodCall { span, .. } => *span,
+        | Expr::MethodCall { span, .. }
+        | Expr::Try { span, .. } => *span,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::check::check;
-    use crate::lexer::lex;
-    use crate::parser::parse;
 
     fn run_src(src: &str) -> Result<RunResult, String> {
-        let tokens = lex(src).map_err(|d| d.message)?;
-        let program = parse(&tokens).map_err(|d| d.message)?;
-        let program = crate::prelude::merge(program);
-        check(&program).map_err(|diags| {
+        crate::run_source(src).map_err(|diags| {
             diags
                 .into_iter()
                 .map(|d| d.message)
                 .collect::<Vec<_>>()
                 .join("; ")
-        })?;
-        run(&program).map_err(|d| d.message)
+        })
     }
 
     #[test]
@@ -3475,6 +3718,105 @@ mod tests {
         let src = "interface Printable { string to_string(Self self); } struct Point { int x; } string to_string(Point p) { return \"pt\"; } string render<T: Printable>(T x) { return x.to_string(); } string render2<T: Printable>(T x) { return to_string(x); } int main() { Point p = { 1 }; print_string(render(p)); print_string(render2(p)); return 0; }";
         let result = run_src(src).unwrap();
         assert_eq!(result.output, "ptpt");
+    }
+
+    #[test]
+    fn interprets_m4_try_fail_and_bare_returns() {
+        let src = "Result<int, string> parse(int x) { if (x == 0) { return Error(\"zero\"); } return 7; } Result<int, string> use(int x) { int n = try parse(x); return n; } int main() { int a = try use(1) catch e { return 1; }; int b = try use(0) catch e { print_string(e); return 8080; }; print_int(a + b); return 0; }";
+        let result = run_src(src).unwrap();
+        assert_eq!(result.output, "zero8087");
+        assert_eq!(result.exit_code, 0);
+
+        let src = "Result<T, E> id_ok<T, E>(take T x) { return x; } Result<T, E> id_err<T, E>(take E e) { return e; } int main() { Result<int, string> a = id_ok(5); Result<int, string> b = id_err(\"bad\"); int x = try a catch e { print_string(e); return 1; }; int y = try b catch e { print_string(e); return 2; }; print_int(x + y); return 0; }";
+        assert_eq!(output(src), "bad7");
+
+        let src = "Result<Result<int, string>, string> inner() { return Ok(Ok(3)); } Result<Result<int, string>, string> outer() { return inner(); } int main() { Result<Result<int, string>, string> r = outer(); Result<int, string> inner_r = try r catch e { return Ok(1); }; int v = try inner_r catch e { return 2; }; print_int(v); return 0; }";
+        assert_eq!(output(src), "3");
+        let src = "Result<Result<int, string>, string> outer() { return Ok(Ok(4)); } int main() { Result<Result<int, string>, string> r = outer(); Result<int, string> inner_r = try r catch e { return Ok(1); }; int v = try inner_r catch e { return 2; }; print_int(v); return 0; }";
+        assert_eq!(output(src), "4");
+    }
+
+    #[test]
+    fn interprets_m4_statement_catch_and_catch_returns() {
+        let src = "int main() { Result<int, string> r = Error(\"e\"); try r catch e { print_string(e); }; Result<int, string> r2 = Error(\"x\"); try r2 catch e { print_string(\"caught\"); return; print_string(\"never\"); }; print_string(\"done\"); Result<int, string> ok = Ok(5); try ok catch e { print_string(\"bad\"); }; print_string(\"end\"); return 0; }";
+        assert_eq!(output(src), "ecaughtdoneend");
+
+        let src = "int f(Result<int, string> r) { int n = try r catch e { int i = 0; while (i < 3) { if (i == 1) { return 42; } print_int(i); i = i + 1; } return 99; }; return n; } int main() { Result<int, string> bad = Error(\"e\"); print_int(f(bad)); Result<int, string> good = Ok(5); print_int(f(good)); return 0; }";
+        assert_eq!(output(src), "0425");
+
+        let src = "int main() { Result<int, string> bad = Error(\"e\"); try bad catch e { while (true) { print_string(\"in\"); return; } }; print_string(\"after\"); return 0; }";
+        assert_eq!(output(src), "inafter");
+    }
+
+    #[test]
+    fn interprets_m4_nested_try_catch_and_fail_bypass() {
+        let src = "int main() { Result<int, string> r = Error(\"a\"); int n = try r catch e0 { Result<int, string> r2 = Error(\"b\"); int m = try r2 catch e0 { print_string(e0); return 2; }; print_string(e0); return m; }; print_int(n); return 0; }";
+        assert_eq!(output(src), "ba2");
+
+        let src = "Result<int, string> f(Result<int, string> r) { int n = try r catch e { int m = try Error(\"inner\") catch e2 { print_string(e2); return 5; }; print_string(\"outer\"); return m; }; return n; } int main() { int x = try f(Error(\"outererr\")) catch e { return 9; }; print_int(x); return 0; }";
+        assert_eq!(output(src), "innerouter5");
+
+        let src = "Result<int, string> f(Result<int, string> r) { int n = try r catch e { print_string(\"H\"); fail e; }; return n; } int main() { int x = try f(Error(\"E\")) catch e { print_string(\"C\"); print_string(e); return 0; }; return 0; }";
+        assert_eq!(output(src), "HCE");
+    }
+
+    #[test]
+    fn interprets_m4_drops_on_fail_catch_and_error_paths() {
+        let src = "struct F { int id; } void drop(inout F f) { print_string(\"d\"); print_int(f.id); } Result<int, string> boom() { F a = F { 1 }; F b = F { 2 }; fail \"bad\"; } Result<int, string> wrap() { F c = F { 3 }; int x = try boom() catch e { F h = F { 4 }; print_string(\"h\"); fail e; }; return x; } int main() { Result<int, string> r = Error(\"start\"); F m = F { 5 }; int v = try wrap() catch e { print_string(e); return 7; }; return 0; }";
+        assert_eq!(output(src), "d2d1hd4d3badd5");
+
+        let src = "struct F { int id; } void drop(inout F f) { print_string(\"d\"); print_int(f.id); } Result<F, string> get(int x) { if (x == 0) { return Error(\"e\"); } return F { 1 }; } int main() { F out = try get(0) catch e { F c = F { 2 }; return F { 3 }; }; print_string(\"out\"); print_int(out.id); return 0; }";
+        assert_eq!(output(src), "d2out3d3");
+
+        let src = "struct F { int id; } void drop(inout F f) { print_string(\"d\"); print_int(f.id); } int main() { Result<F, string> r = Ok(F { 1 }); F x = try r catch e { return F { 2 }; }; print_int(x.id); return 0; }";
+        assert_eq!(output(src), "1d1");
+
+        let src = "struct F { int id; } void drop(inout F f) { print_string(\"d\"); print_int(f.id); } int main() { Result<int, F> r = Error(F { 6 }); int n = try r catch e { print_string(\"id\"); print_int(e.id); return 0; }; return n; }";
+        assert_eq!(output(src), "id6d6");
+    }
+
+    #[test]
+    fn interprets_m4_runtime_errors_are_not_caught() {
+        let src = "Result<int, string> div(int x) { print_int(10 / x); return 0; } int main() { int n = try div(0) catch e { print_string(\"caught\"); return 1; }; return n; }";
+        assert_eq!(run_src(src).unwrap_err(), "runtime error: division by zero");
+        let src = "Result<int, string> overflow() { int x = 9223372036854775807; return x + 1; } int main() { int n = try overflow() catch e { print_string(\"caught\"); return 1; }; return n; }";
+        assert_eq!(run_src(src).unwrap_err(), "runtime error: integer overflow");
+    }
+
+    #[test]
+    fn interprets_m4_drops_owned_values_before_try_failure_in_expressions() {
+        let base = "struct F { int id; } void drop(inout F f) { print_string(\"d\"); print_int(f.id); } Result<int, string> bad_i() { fail \"no\"; } ";
+        let tail = " int main() { int n = try caller() catch e { print_string(\"caught\"); return 0; }; return n; }";
+
+        let src = format!(
+            "{}void consume2(take F f, int x) {{ print_int(x); }} Result<int, string> caller() {{ F x = F {{ 1 }}; consume2(x, try bad_i()); return 0; }}{}",
+            base, tail
+        );
+        assert_eq!(output(&src), "d1caught");
+
+        let src = format!(
+            "{}void consume_generic<T>(take T a, int x) {{ print_int(x); }} Result<int, string> caller() {{ F x = F {{ 4 }}; consume_generic(x, try bad_i()); return 0; }}{}",
+            base, tail
+        );
+        assert_eq!(output(&src), "d4caught");
+
+        let src = format!(
+            "{}void consume_method(take F self, int x) {{ print_int(x); }} Result<int, string> caller() {{ F x = F {{ 5 }}; x.consume_method(try bad_i()); return 0; }}{}",
+            base, tail
+        );
+        assert_eq!(output(&src), "d5caught");
+
+        let src = format!(
+            "{}struct S {{ F a; int b; }} Result<int, string> caller() {{ F x = F {{ 2 }}; S s = S {{ a = x, b = try bad_i() }}; return s.b; }}{}",
+            base, tail
+        );
+        assert_eq!(output(&src), "d2caught");
+
+        let src = format!(
+            "{}enum Pair {{ P(F f, int n) }} Result<int, string> caller() {{ F x = F {{ 3 }}; Pair p = P(x, try bad_i()); return 0; }}{}",
+            base, tail
+        );
+        assert_eq!(output(&src), "d3caught");
     }
 
     #[test]

@@ -1,0 +1,37 @@
+struct F {
+    int id;
+}
+
+void drop(inout F f) {
+    print_string("d");
+    print_int(f.id);
+    println();
+}
+
+Result<int, string> boom() {
+    F a = F { 1 };
+    F b = F { 2 };
+    fail "bad";
+}
+
+Result<int, string> wrap() {
+    F c = F { 3 };
+    int x = try boom() catch e {
+        F h = F { 4 };
+        print_string("h");
+        println();
+        fail e;
+    };
+    return x;
+}
+
+int main() {
+    Result<int, string> r = Error("start");
+    F m = F { 5 };
+    int v = try wrap() catch e {
+        print_string(e);
+        println();
+        return 7;
+    };
+    return 0;
+}

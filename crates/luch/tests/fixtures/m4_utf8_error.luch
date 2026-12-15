@@ -1,0 +1,8 @@
+// αβγ
+Result<int, string> f() {
+    return true;
+}
+
+int main() {
+    return 0;
+}

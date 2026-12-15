@@ -1,0 +1,46 @@
+int fallback(Result<int, string> r) {
+    int value = try r catch err {
+        int i = 0;
+        while (i < 3) {
+            if (i == 1) {
+                print_string("ret");
+                return 42;
+            }
+            print_int(i);
+            i = i + 1;
+        }
+        return 99;
+    };
+    return value;
+}
+
+Result<int, string> nested(Result<int, string> outer) {
+    int n = try outer catch e {
+        int m = try Error("inner") catch e2 {
+            print_string(e2);
+            return 5;
+        };
+        print_string("outer");
+        return m;
+    };
+    return n;
+}
+
+int main() {
+    Result<int, string> bad = Error("e");
+    try bad catch e {
+        print_string("caught");
+        return;
+        print_string("never");
+    };
+    print_string("done");
+    Result<int, string> bad2 = Error("x");
+    print_int(fallback(bad2));
+    Result<int, string> good = Ok(5);
+    print_int(fallback(good));
+    int n = try nested(bad2) catch e {
+        return 1;
+    };
+    print_int(n);
+    return 0;
+}

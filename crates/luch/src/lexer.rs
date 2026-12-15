@@ -11,6 +11,9 @@ pub enum TokenKind {
     KwElse,
     KwWhile,
     KwReturn,
+    KwTry,
+    KwCatch,
+    KwFail,
     KwTrue,
     KwFalse,
     KwInt,
@@ -257,6 +260,9 @@ impl<'a> Lexer<'a> {
             "else" => TokenKind::KwElse,
             "while" => TokenKind::KwWhile,
             "return" => TokenKind::KwReturn,
+            "try" => TokenKind::KwTry,
+            "catch" => TokenKind::KwCatch,
+            "fail" => TokenKind::KwFail,
             "true" => TokenKind::KwTrue,
             "false" => TokenKind::KwFalse,
             "int" => TokenKind::KwInt,
@@ -576,6 +582,19 @@ mod tests {
         assert_eq!(
             kinds("interface"),
             vec![TokenKind::KwInterface, TokenKind::Eof]
+        );
+    }
+
+    #[test]
+    fn lexes_m4_error_keywords() {
+        assert_eq!(
+            kinds("try catch fail"),
+            vec![
+                TokenKind::KwTry,
+                TokenKind::KwCatch,
+                TokenKind::KwFail,
+                TokenKind::Eof
+            ]
         );
     }
 

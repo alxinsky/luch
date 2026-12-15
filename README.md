@@ -2,7 +2,7 @@
 
 Luch is a compact, compiled, statically typed, memory-safe programming language: C-like syntax and feel, Rust-like safety and performance, Lua's small-core philosophy, and Go-like fast builds.
 
-**Status: Milestone 3 — generics, structural interfaces, and operator overloading.** The design is complete (see [docs/design.md](docs/design.md)); the implementation so far is a small Rust `luch` binary that lexes, parses, type-checks and tree-walk interprets the Milestone 0/1/2 subsets plus generic structs/enums/functions with inference, structural interfaces and constraints, `Copyable`, overloaded operators, and a built-in prelude with `Option<T>`, `Result<T, E>`, `Equatable`, `Ordered`, and arithmetic interfaces.
+**Status: Milestone 4 — error handling and propagation.** The design is complete (see [docs/design.md](docs/design.md)); the implementation so far is a small Rust `luch` binary that lexes, parses, type-checks and tree-walk interprets the Milestone 0/1/2/3 subsets plus `try`, `try ... catch err`, catch-local fallback `return`, `fail`, and bare-return `Result<T, E>` sugar, with exact diagnostics and deterministic ownership/drops on error paths.
 
 ## Build and test
 
@@ -20,9 +20,21 @@ cargo run -- run crates/luch/tests/fixtures/hello.luch
 cargo run -- run crates/luch/tests/fixtures/ownership.luch
 cargo run -- run crates/luch/tests/fixtures/generics.luch
 cargo run -- run crates/luch/tests/fixtures/prelude.luch
+cargo run -- run crates/luch/tests/fixtures/errors.luch
+cargo run -- run crates/luch/tests/fixtures/try_catch.luch
+cargo run -- run crates/luch/tests/fixtures/error_drop_order.luch
 ```
 
 `luch run` writes the program's output to stdout and exits with `main`'s return value. Diagnostics are printed as `path:line:col: error: message` and exit 1; usage errors exit 2.
+
+## Milestone 4 additions
+
+- `try expr`: evaluates a `Result<T, E>` expression; on success yields `T`, on failure returns the exact error type `E` from the enclosing `Result<U, E>`-returning function (no error conversion/coercion). Valid in value and statement positions; without `catch` requires a `Result`-returning function with identical error type.
+- `try expr catch err { ... }`: handles a `Result<T, E>` failure locally with a mutable owned `err: E` binding scoped to the catch block. Catch-local `return value;` supplies the fallback of type `T` when the try/catch value is used; every catch path must return a fallback or diverge via `fail`. In statement position the catch handler may fall through, and bare `return;` exits the catch handler early without returning from the enclosing function. Catch-local returns work through nested blocks, loops, switches, and nested try/catch expressions.
+- `fail expr;`: early function failure with exact error type `E` in `Result<T, E>`-returning functions; an ordinary failed `Result` to callers, never intercepted by the current or an inner catch; runs normal deterministic cleanup/drops.
+- Bare `return` sugar in `Result<T, E>` functions: `return x;` where `x: T` returns success and `return e;` where `e: E` returns failure. Ambiguous cases (`T == E`, nested `Result`, expressions matching both) are compile errors requiring explicit `Ok(...)` / `Error(...)`; explicit constructors are always allowed. Non-`Result` returns are unchanged.
+- Ownership and drops: `try` consumes its operand as an owned value (copyable `Result` copies, move-only moves); success moves out `T` and failure moves `E` without double-dropping the wrapper; catch `err`, catch locals, and fallback returns drop in reverse creation order unless moved out; `fail` drops locals/take parameters like early `return` while the returned error moves out; custom `drop` runs exactly once on every new exit path.
+- Runtime errors/panics (division/remainder by zero, overflow, stack overflow) remain diagnostics and are not catchable; catch handles only `Result` failures from `try`.
 
 ## Milestone 3 additions
 
@@ -54,7 +66,7 @@ cargo run -- run crates/luch/tests/fixtures/prelude.luch
 
 Multi-line, CRLF, and UTF-8 diagnostics keep exact `path:line:col` positions.
 
-Not yet implemented: `try`/`catch`/`fail` and error propagation, closures/function values, borrowed views/slices, containers/COW/`Shared`/`Weak`, `for ... in`/iterators, modules/packages/`import`/`export`/`std.io`, comptime, const/higher-kinded/associated generics or generic methods, dynamic dispatch/trait objects, floats/`char`/numeric conversions, `Printable`/formatting redesign, FFI/`unsafe`, threads/concurrency, package tooling, and the Cranelift native backend.
+Not yet implemented: error conversion/coercion traits, universal error base types, error sets/unions, `?`, exceptions/unwinding or catching panics, new `Result` helper functions, closures/function values, borrowed views/slices, containers/COW/`Shared`/`Weak`, `for ... in`/iterators, modules/packages/`import`/`export`/`std.io`, comptime, const/higher-kinded/associated generics or generic methods, dynamic dispatch/trait objects, floats/`char`/numeric conversions, `Printable`/formatting redesign, FFI/`unsafe`, threads/concurrency, package tooling, and the Cranelift native backend.
 
 ## Documents
 
@@ -63,3 +75,4 @@ Not yet implemented: `try`/`catch`/`fail` and error propagation, closures/functi
 - [Milestone 1 implementation plan](docs/superpowers/plans/2026-12-15-luch-m1-composite-types.md)
 - [Milestone 2 implementation plan](docs/superpowers/plans/2026-12-15-luch-m2-ownership.md)
 - [Milestone 3 implementation plan](docs/superpowers/plans/2026-12-15-luch-m3-generics-interfaces.md)
+- [Milestone 4 implementation plan](docs/superpowers/plans/2026-12-15-luch-m4-errors.md)

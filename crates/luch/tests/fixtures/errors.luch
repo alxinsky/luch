@@ -1,0 +1,65 @@
+Result<int, string> parse(int x) {
+    if (x == 0) {
+        return "zero";
+    }
+    return 7;
+}
+
+Result<int, string> wrap(int x) {
+    int n = try parse(x);
+    return n;
+}
+
+Result<int, string> negative(take int x) {
+    if (x < 0) {
+        fail "negative";
+    }
+    return x;
+}
+
+Result<T, E> id_ok<T, E>(take T x) {
+    return x;
+}
+
+Result<T, E> id_err<T, E>(take E e) {
+    return e;
+}
+
+int main() {
+    int a = try wrap(1) catch e {
+        print_string("err:");
+        print_string(e);
+        println();
+        return 0;
+    };
+    int b = try wrap(0) catch e {
+        print_string("err:");
+        print_string(e);
+        println();
+        return 9;
+    };
+    int f = try negative(-1) catch e {
+        print_string("err:");
+        print_string(e);
+        println();
+        return 4;
+    };
+    Result<int, string> ok = id_ok(5);
+    Result<int, string> bad = id_err("generic");
+    int c = try ok catch e {
+        return 100;
+    };
+    int d = try bad catch e {
+        print_string("err:");
+        print_string(e);
+        println();
+        return 3;
+    };
+    print_int(a);
+    println();
+    print_int(b);
+    println();
+    print_int(c + d + f);
+    println();
+    return 0;
+}

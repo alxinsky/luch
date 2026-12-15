@@ -218,6 +218,14 @@ pub enum PatternKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct CatchClause {
+    pub binder: String,
+    pub binder_span: Span,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PatternBinding {
     pub is_take: bool,
     pub name: String,
@@ -249,6 +257,10 @@ pub enum Stmt {
     },
     Return {
         value: Option<Expr>,
+        span: Span,
+    },
+    Fail {
+        value: Expr,
         span: Span,
     },
     If(IfStmt),
@@ -348,6 +360,11 @@ pub enum Expr {
         method: String,
         method_span: Span,
         args: Vec<Expr>,
+        span: Span,
+    },
+    Try {
+        expr: Box<Expr>,
+        catch: Option<CatchClause>,
         span: Span,
     },
 }
