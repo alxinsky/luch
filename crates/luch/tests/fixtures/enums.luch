@@ -1,0 +1,41 @@
+enum Shape {
+    Circle(int radius),
+    Rect(int width, int height),
+    Empty
+}
+
+int area(Shape shape) {
+    switch shape {
+    case Circle(radius):
+        return radius * radius;
+    case Rect(width, height):
+        return width * height;
+    case Empty:
+        return 0;
+    }
+}
+
+int describe(Shape shape) {
+    if shape is Circle(radius) {
+        return radius;
+    } else if shape is Rect(width, height) {
+        return width * height;
+    } else if shape is Empty {
+        return -1;
+    } else {
+        return 0;
+    }
+}
+
+int main() {
+    Shape a = Circle(3);
+    Shape b = Shape.Rect(4, 5);
+    Shape c = Empty;
+    print_int(area(a));
+    print_int(area(b));
+    print_int(area(c));
+    print_int(describe(a));
+    print_int(describe(c));
+    println();
+    return 0;
+}

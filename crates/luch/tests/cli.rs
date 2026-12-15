@@ -113,3 +113,66 @@ fn run_missing_file_errors() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).starts_with("luch: cannot read"));
 }
+
+#[test]
+fn runs_struct_fixture() {
+    let path = fixture("structs.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "347570\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn runs_enum_fixture() {
+    let path = fixture("enums.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "92003-1\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn check_reports_missing_field() {
+    let path = fixture("missing_field.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let prefix = format!("{}:7:15:", path.display());
+    assert!(err.starts_with(&prefix), "stderr was {err:?}");
+    assert!(
+        err.contains("error: missing field 'y' in struct 'Point'"),
+        "stderr was {err:?}"
+    );
+}
+
+#[test]
+fn check_reports_non_exhaustive_switch() {
+    let path = fixture("nonexhaustive.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let green = format!(
+        "{}:8:5: error: non-exhaustive switch: missing variant 'Green'",
+        path.display()
+    );
+    let blue = "error: non-exhaustive switch: missing variant 'Blue'";
+    assert!(err.contains(&green), "stderr was {err:?}");
+    assert!(err.contains(blue), "stderr was {err:?}");
+}
+
+#[test]
+fn check_reports_utf8_fixture_diagnostic() {
+    let path = fixture("utf8_error.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let expected = format!(
+        "{}:8:24: error: struct 'Point' has no field 'z'",
+        path.display()
+    );
+    assert!(err.contains(&expected), "stderr was {err:?}");
+}

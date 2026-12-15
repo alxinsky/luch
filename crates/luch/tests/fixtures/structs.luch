@@ -1,0 +1,27 @@
+struct Point {
+    int x;
+    int y = 0;
+}
+
+struct Pair {
+    Point a;
+    Point b;
+}
+
+int main() {
+    Point p = { 3, 4 };
+    Point q = { y = 5, x = 6 };
+    Point s = Point { 7 };
+    Point r = { 8, 9 };
+    Pair pair = { p, q };
+    const Point c = s;
+    q.x = c.x;
+    print_int(p.x);
+    print_int(p.y);
+    print_int(q.x);
+    print_int(q.y);
+    print_int(s.x);
+    print_int(s.y);
+    println();
+    return 0;
+}

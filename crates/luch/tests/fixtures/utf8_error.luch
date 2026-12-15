@@ -1,0 +1,10 @@
+// αβγ
+struct Point {
+    int x;
+    int y;
+}
+
+int main() {
+    Point p = { x = 1, z = 2 };
+    return p.x;
+}

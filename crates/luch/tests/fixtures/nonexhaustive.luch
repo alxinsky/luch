@@ -1,0 +1,13 @@
+enum Color {
+    Red,
+    Green,
+    Blue
+}
+
+int main() { Color c = Color.Red;
+    switch c {
+    case Red:
+        return 1;
+    }
+    return 0;
+}
