@@ -141,6 +141,9 @@ impl<'a> Parser<'a> {
                     span: Span::new(pstart, ntok.span.end),
                 });
                 if self.eat(TokenKind::Comma) {
+                    if self.check(TokenKind::RParen) {
+                        break;
+                    }
                     continue;
                 }
                 break;
@@ -343,23 +346,23 @@ impl<'a> Parser<'a> {
         let start = self.at().span.start;
         match self.at().kind.clone() {
             TokenKind::Int(n) => {
-                self.advance();
-                Ok(Expr::Int(n))
+                let tok = self.advance();
+                Ok(Expr::Int(n, tok.span))
             }
             TokenKind::Str(s) => {
-                self.advance();
-                Ok(Expr::Str(s))
+                let tok = self.advance();
+                Ok(Expr::Str(s, tok.span))
             }
             TokenKind::KwTrue => {
-                self.advance();
-                Ok(Expr::Bool(true))
+                let tok = self.advance();
+                Ok(Expr::Bool(true, tok.span))
             }
             TokenKind::KwFalse => {
-                self.advance();
-                Ok(Expr::Bool(false))
+                let tok = self.advance();
+                Ok(Expr::Bool(false, tok.span))
             }
             TokenKind::Ident(name) => {
-                self.advance();
+                let name_tok = self.advance();
                 if self.check(TokenKind::LParen) {
                     self.advance();
                     let mut args = Vec::new();
@@ -367,6 +370,9 @@ impl<'a> Parser<'a> {
                         loop {
                             args.push(self.parse_expr()?);
                             if self.eat(TokenKind::Comma) {
+                                if self.check(TokenKind::RParen) {
+                                    break;
+                                }
                                 continue;
                             }
                             break;
@@ -376,7 +382,7 @@ impl<'a> Parser<'a> {
                     let span = Span::new(start, self.prev_end);
                     Ok(Expr::Call { name, args, span })
                 } else {
-                    Ok(Expr::Ident(name))
+                    Ok(Expr::Ident(name, name_tok.span))
                 }
             }
             TokenKind::LParen => {
@@ -500,7 +506,7 @@ mod tests {
                 right,
                 ..
             } => {
-                assert_eq!(*right, Expr::Bool(true));
+                assert!(matches!(*right, Expr::Bool(true, _)));
                 match *left {
                     Expr::Binary {
                         op: BinaryOp::Eq,
@@ -508,7 +514,7 @@ mod tests {
                         right,
                         ..
                     } => {
-                        assert_eq!(*right, Expr::Int(7));
+                        assert!(matches!(*right, Expr::Int(7, _)));
                         match *left {
                             Expr::Binary {
                                 op: BinaryOp::Add,
@@ -516,7 +522,7 @@ mod tests {
                                 right,
                                 ..
                             } => {
-                                assert_eq!(*left, Expr::Int(1));
+                                assert!(matches!(*left, Expr::Int(1, _)));
                                 match *right {
                                     Expr::Binary {
                                         op: BinaryOp::Mul,
@@ -524,8 +530,8 @@ mod tests {
                                         right,
                                         ..
                                     } => {
-                                        assert_eq!(*left, Expr::Int(2));
-                                        assert_eq!(*right, Expr::Int(3));
+                                        assert!(matches!(*left, Expr::Int(2, _)));
+                                        assert!(matches!(*right, Expr::Int(3, _)));
                                     }
                                     other => panic!("expected multiplication, got {:?}", other),
                                 }
@@ -604,5 +610,14 @@ mod tests {
             "message was {}",
             err.message
         );
+    }
+
+    #[test]
+    fn allows_trailing_commas_in_parameter_and_argument_lists() {
+        let program = parse_src("int add(int a, int b,) { return a + b; }").unwrap();
+        assert_eq!(program.functions[0].params.len(), 2);
+
+        let program = parse_src("int main() { print_int(add(1, 2,),); return 0; }").unwrap();
+        assert_eq!(program.functions[0].name, "main");
     }
 }

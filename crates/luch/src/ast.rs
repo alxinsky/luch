@@ -102,10 +102,10 @@ pub enum BinaryOp {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
-    Int(i64),
-    Bool(bool),
-    Str(String),
-    Ident(String),
+    Int(i64, Span),
+    Bool(bool, Span),
+    Str(String, Span),
+    Ident(String, Span),
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,

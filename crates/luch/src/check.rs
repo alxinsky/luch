@@ -135,7 +135,7 @@ impl Checker {
                 init,
                 span,
             } => {
-                let init_ty = self.check_expr(init, scopes, f, *span);
+                let init_ty = self.check_expr(init, scopes, f);
                 if *ty == Type::Void {
                     self.push_error(*span, "type 'void' is only allowed as a return type");
                 } else if let Some(t) = init_ty {
@@ -159,7 +159,7 @@ impl Checker {
                 }
             }
             Stmt::Assign { name, value, span } => {
-                let value_ty = self.check_expr(value, scopes, f, *span);
+                let value_ty = self.check_expr(value, scopes, f);
                 match lookup_var(scopes, name) {
                     None => {
                         self.push_error(*span, format!("undefined variable '{}'", name));
@@ -192,7 +192,7 @@ impl Checker {
             }
             Stmt::Return { value, span } => match value {
                 Some(expr) => {
-                    let ty = self.check_expr(expr, scopes, f, *span);
+                    let ty = self.check_expr(expr, scopes, f);
                     if let Some(t) = ty {
                         if f.ret == Type::Void {
                             self.push_error(
@@ -226,12 +226,12 @@ impl Checker {
                 }
             },
             Stmt::If(ifstmt) => self.check_if(ifstmt, scopes, f),
-            Stmt::While { cond, body, span } => {
-                let ty = self.check_expr(cond, scopes, f, *span);
+            Stmt::While { cond, body, .. } => {
+                let ty = self.check_expr(cond, scopes, f);
                 if let Some(t) = ty {
                     if t != Type::Bool {
                         self.push_error(
-                            *span,
+                            expr_span(cond),
                             format!("while condition must be bool, found {}", type_name(t)),
                         );
                     }
@@ -246,7 +246,7 @@ impl Checker {
                         "only function calls can be used as statements",
                     );
                 } else {
-                    let _ = self.check_expr(expr, scopes, f, expr_span(expr));
+                    let _ = self.check_expr(expr, scopes, f);
                 }
             }
         }
@@ -258,7 +258,7 @@ impl Checker {
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
     ) {
-        let ty = self.check_expr(&ifstmt.cond, scopes, f, ifstmt.span);
+        let ty = self.check_expr(&ifstmt.cond, scopes, f);
         if let Some(t) = ty {
             if t != Type::Bool {
                 self.push_error(
@@ -280,21 +280,20 @@ impl Checker {
         expr: &Expr,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
-        fallback: Span,
     ) -> Option<Type> {
         match expr {
-            Expr::Int(_) => Some(Type::Int),
-            Expr::Bool(_) => Some(Type::Bool),
-            Expr::Str(_) => Some(Type::String),
-            Expr::Ident(name) => match lookup_var(scopes, name) {
+            Expr::Int(_, _) => Some(Type::Int),
+            Expr::Bool(_, _) => Some(Type::Bool),
+            Expr::Str(_, _) => Some(Type::String),
+            Expr::Ident(name, span) => match lookup_var(scopes, name) {
                 Some(info) => Some(info.ty),
                 None => {
-                    self.push_error(fallback, format!("undefined variable '{}'", name));
+                    self.push_error(*span, format!("undefined variable '{}'", name));
                     None
                 }
             },
             Expr::Unary { op, expr, span } => {
-                let t = self.check_expr(expr, scopes, f, *span)?;
+                let t = self.check_expr(expr, scopes, f)?;
                 match op {
                     UnaryOp::Neg => {
                         if t == Type::Int {
@@ -326,8 +325,8 @@ impl Checker {
                 right,
                 span,
             } => {
-                let lt = self.check_expr(left, scopes, f, *span);
-                let rt = self.check_expr(right, scopes, f, *span);
+                let lt = self.check_expr(left, scopes, f);
+                let rt = self.check_expr(right, scopes, f);
                 let (Some(lt), Some(rt)) = (lt, rt) else {
                     return None;
                 };
@@ -386,13 +385,13 @@ impl Checker {
                 } else {
                     self.push_error(*span, format!("undefined function '{}'", name));
                     for arg in args {
-                        let _ = self.check_expr(arg, scopes, f, *span);
+                        let _ = self.check_expr(arg, scopes, f);
                     }
                     return None;
                 };
                 let mut arg_types = Vec::with_capacity(args.len());
                 for arg in args {
-                    arg_types.push(self.check_expr(arg, scopes, f, *span));
+                    arg_types.push(self.check_expr(arg, scopes, f));
                 }
                 if args.len() != expected_params.len() {
                     self.push_error(
@@ -405,13 +404,16 @@ impl Checker {
                         ),
                     );
                 } else {
-                    for (i, (expected, actual)) in
-                        expected_params.iter().zip(arg_types.iter()).enumerate()
+                    for (i, ((expected, actual), arg)) in expected_params
+                        .iter()
+                        .zip(arg_types.iter())
+                        .zip(args.iter())
+                        .enumerate()
                     {
                         if let Some(actual) = actual {
                             if actual != expected {
                                 self.push_error(
-                                    *span,
+                                    expr_span(arg),
                                     format!(
                                         "argument {} of '{}' expects {}, found {}",
                                         i + 1,
@@ -439,8 +441,13 @@ fn lookup_var(scopes: &[HashMap<String, VarInfo>], name: &str) -> Option<VarInfo
 
 fn expr_span(expr: &Expr) -> Span {
     match expr {
-        Expr::Unary { span, .. } | Expr::Binary { span, .. } | Expr::Call { span, .. } => *span,
-        _ => Span::new(0, 0),
+        Expr::Int(_, span)
+        | Expr::Bool(_, span)
+        | Expr::Str(_, span)
+        | Expr::Ident(_, span)
+        | Expr::Unary { span, .. }
+        | Expr::Binary { span, .. }
+        | Expr::Call { span, .. } => *span,
     }
 }
 
@@ -648,6 +655,46 @@ mod tests {
         assert_eq!(
             errs("int f() { print_string(1); return 0; }"),
             vec!["argument 1 of 'print_string' expects string, found int"]
+        );
+    }
+
+    fn diag_positions(src: &str) -> Vec<(usize, usize, String)> {
+        let tokens = lex(src).unwrap();
+        let program = parse(&tokens).unwrap();
+        match check(&program) {
+            Ok(()) => Vec::new(),
+            Err(diags) => diags
+                .into_iter()
+                .map(|d| {
+                    let (line, col) = crate::span::line_col(src, d.span.start);
+                    (line, col, d.message)
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn diagnostics_report_exact_multiline_utf8_and_crlf_positions() {
+        let src = "// αβγ\r\nint f() {\r\n    if (1) {\r\n        return 0;\r\n    }\r\n    return 1;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(3, 9, "if condition must be bool, found int".to_string())]
+        );
+
+        let src = "// αβγ\r\nint f() {\r\n    1;\r\n    return 0;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                3,
+                5,
+                "only function calls can be used as statements".to_string()
+            )]
+        );
+
+        let src = "// αβγ\r\nint f() {\r\n    return missing;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(3, 12, "undefined variable 'missing'".to_string())]
         );
     }
 }

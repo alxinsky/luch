@@ -241,16 +241,14 @@ impl<'a> Interpreter<'a> {
         scopes: &mut Vec<HashMap<String, Value>>,
     ) -> Result<Value, Diagnostic> {
         match expr {
-            Expr::Int(n) => Ok(Value::Int(*n)),
-            Expr::Bool(b) => Ok(Value::Bool(*b)),
-            Expr::Str(s) => Ok(Value::Str(s.clone())),
-            Expr::Ident(name) => scopes
+            Expr::Int(n, _) => Ok(Value::Int(*n)),
+            Expr::Bool(b, _) => Ok(Value::Bool(*b)),
+            Expr::Str(s, _) => Ok(Value::Str(s.clone())),
+            Expr::Ident(name, span) => scopes
                 .iter()
                 .rev()
                 .find_map(|scope| scope.get(name).cloned())
-                .ok_or_else(|| {
-                    runtime_error(Span::new(0, 0), &format!("undefined variable '{}'", name))
-                }),
+                .ok_or_else(|| runtime_error(*span, &format!("undefined variable '{}'", name))),
             Expr::Unary { op, expr, span } => {
                 let value = self.eval_expr(expr, scopes)?;
                 match (op, value) {
