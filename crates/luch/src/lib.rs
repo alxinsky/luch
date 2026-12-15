@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod builtins;
 pub mod check;
+pub mod const_eval;
 pub mod diag;
 pub mod interp;
 pub mod lexer;
