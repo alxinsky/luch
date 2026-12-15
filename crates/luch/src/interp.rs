@@ -391,15 +391,22 @@ impl<'a> Interpreter<'a> {
         scopes: &mut Vec<HashMap<String, Binding>>,
     ) -> Result<Flow, Diagnostic> {
         let value = self.eval_expr(scrutinee, None, scopes)?;
+        let mut default_arm: Option<&SwitchArm> = None;
         for arm in arms {
             if arm.is_default {
-                return self.exec_stmts_with_bindings(&arm.body, scopes, Vec::new());
+                if default_arm.is_none() {
+                    default_arm = Some(arm);
+                }
+                continue;
             }
             for pattern in &arm.patterns {
                 if let Some(bindings) = self.match_pattern(pattern, &value, scopes)? {
                     return self.exec_stmts_with_bindings(&arm.body, scopes, bindings);
                 }
             }
+        }
+        if let Some(arm) = default_arm {
+            return self.exec_stmts_with_bindings(&arm.body, scopes, Vec::new());
         }
         Ok(Flow::Normal)
     }
@@ -1142,6 +1149,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.output, "4ok");
+    }
+
+    #[test]
+    fn default_switch_arm_runs_only_when_no_case_matches() {
+        let result = run_src(
+            "int main() { int r = 0; int x = 2; switch x { default: r = 0; case 2: r = 2; } print_int(r); switch x { default: r = 9; case 1: r = 1; } print_int(r); switch 1 { default: r = 7; case 2: r = 3; } print_int(r); return 0; }",
+        )
+        .unwrap();
+        assert_eq!(result.output, "297");
+    }
+
+    #[test]
+    fn void_if_is_and_composite_constant_patterns_are_rejected() {
+        assert_eq!(
+            run_src("void g() { } int main() { if g() is 5 { return 1; } else { return 0; } }")
+                .unwrap_err(),
+            "cannot use pattern on void"
+        );
+        assert_eq!(
+            run_src("void g() { } int main() { const int K = 5; if g() is K { return 1; } else { return 0; } }")
+                .unwrap_err(),
+            "cannot use pattern on void"
+        );
+        assert_eq!(
+            run_src("enum E { A } void g() { } int main() { if g() is A { return 1; } else { return 0; } }")
+                .unwrap_err(),
+            "cannot use pattern on void"
+        );
+        assert_eq!(
+            run_src("struct Point { int x; int y; } int main() { const Point p = { 1, 2 }; Point q = { 1, 2 }; switch q { case p: return 1; default: return 0; } }")
+                .unwrap_err(),
+            "constant pattern must be a primitive type, found Point"
+        );
     }
 
     #[test]

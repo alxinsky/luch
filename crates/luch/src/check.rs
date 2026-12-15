@@ -538,13 +538,17 @@ impl Checker {
                 }
                 self.check_block(&ifstmt.then_block, scopes, f)
             }
-            IfCond::Is { expr, pattern, .. } => {
+            IfCond::Is {
+                expr,
+                pattern,
+                span,
+            } => {
                 let scrutinee_ty = self.check_expr(expr, None, scopes);
                 scopes.push(HashMap::new());
-                if let Some(ty) = &scrutinee_ty {
-                    if !matches!(ty, Type::Void) {
-                        let _ = self.check_pattern(pattern, ty, scopes, true);
-                    }
+                if matches!(&scrutinee_ty, Some(Type::Void)) {
+                    self.push_error(*span, "cannot use pattern on void");
+                } else if let Some(ty) = &scrutinee_ty {
+                    let _ = self.check_pattern(pattern, ty, scopes, true);
                 }
                 let returns = self.check_stmts(&ifstmt.then_block.stmts, scopes, f);
                 scopes.pop();
@@ -735,6 +739,14 @@ impl Checker {
                                     format!(
                                         "pattern of type {} cannot match {}",
                                         info.ty, scrutinee_ty
+                                    ),
+                                );
+                            } else if !matches!(&info.ty, Type::Int | Type::Bool | Type::String) {
+                                self.push_error(
+                                    pattern.span,
+                                    format!(
+                                        "constant pattern must be a primitive type, found {}",
+                                        info.ty
                                     ),
                                 );
                             }
@@ -1991,6 +2003,30 @@ mod tests {
         assert_eq!(
             errs("enum S { A(int v), B } int f(S s) { if s is A(v) { return v; } }"),
             vec!["missing return in function 'f'"]
+        );
+    }
+
+    #[test]
+    fn rejects_if_is_on_void_and_composite_constant_patterns() {
+        assert_eq!(
+            errs("void g() { } int f() { if g() is 5 { return 1; } else { return 0; } }"),
+            vec!["cannot use pattern on void"]
+        );
+        assert_eq!(
+            errs("void g() { } int f() { const int K = 5; if g() is K { return 1; } else { return 0; } }"),
+            vec!["cannot use pattern on void"]
+        );
+        assert_eq!(
+            errs("enum E { A } void g() { } int f() { if g() is A { return 1; } else { return 0; } }"),
+            vec!["cannot use pattern on void"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; int y; } int f(Point q) { const Point p = { 1, 2 }; switch q { case p: return 1; default: return 0; } }"),
+            vec!["constant pattern must be a primitive type, found Point"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; int y; } int f() { const Point p = { 1, 2 }; Point q = { 1, 2 }; if q is p { return 1; } else { return 0; } }"),
+            vec!["constant pattern must be a primitive type, found Point"]
         );
     }
 

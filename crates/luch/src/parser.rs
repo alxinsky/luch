@@ -736,12 +736,20 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
+    fn parse_nested_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let previous = self.allow_explicit_struct_literal;
+        self.allow_explicit_struct_literal = true;
+        let result = self.parse_expr();
+        self.allow_explicit_struct_literal = previous;
+        result
+    }
+
     fn parse_arg_list(&mut self) -> Result<Vec<Expr>, Diagnostic> {
         self.expect(TokenKind::LParen, "'('")?;
         let mut args = Vec::new();
         if !self.check(TokenKind::RParen) {
             loop {
-                args.push(self.parse_expr()?);
+                args.push(self.parse_nested_expr()?);
                 if self.eat(TokenKind::Comma) {
                     if self.check(TokenKind::RParen) {
                         break;
@@ -803,7 +811,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LParen => {
                 self.advance();
-                let expr = self.parse_expr()?;
+                let expr = self.parse_nested_expr()?;
                 self.expect(TokenKind::RParen, "')'")?;
                 Ok(expr)
             }
@@ -834,7 +842,7 @@ impl<'a> Parser<'a> {
                 }
                 let (name, name_tok) = self.expect_ident("field name")?;
                 self.expect(TokenKind::Eq, "'='")?;
-                let value = self.parse_expr()?;
+                let value = self.parse_nested_expr()?;
                 fields.push(NamedField {
                     name,
                     name_span: name_tok.span,
@@ -861,7 +869,7 @@ impl<'a> Parser<'a> {
                 if looks_named {
                     return Err(self.here_error("cannot mix positional and named fields"));
                 }
-                values.push(self.parse_expr()?);
+                values.push(self.parse_nested_expr()?);
                 if self.eat(TokenKind::Comma) {
                     if self.check(TokenKind::RBrace) {
                         break;
@@ -1479,6 +1487,58 @@ mod tests {
             err.message
         );
         assert_eq!(err.span, Span::new(src.len(), src.len()));
+    }
+
+    #[test]
+    fn parses_explicit_struct_literals_inside_switch_scrutinees() {
+        let stmt = first_stmt(
+            "int f(Point p) { switch take(Point { 1 }) { case 0: return 0; default: return 1; } }",
+        );
+        match stmt {
+            Stmt::Switch { scrutinee, .. } => match scrutinee {
+                Expr::Call { name, args, .. } => {
+                    assert_eq!(name, "take");
+                    assert_eq!(args.len(), 1);
+                    match &args[0] {
+                        Expr::StructLiteral {
+                            type_name: Some((name, _)),
+                            fields: StructLiteralFields::Positional(values),
+                            ..
+                        } => {
+                            assert_eq!(name, "Point");
+                            assert_eq!(values.len(), 1);
+                        }
+                        other => panic!("expected explicit literal argument, got {:?}", other),
+                    }
+                }
+                other => panic!("expected call scrutinee, got {:?}", other),
+            },
+            other => panic!("expected switch, got {:?}", other),
+        }
+
+        let stmt = first_stmt(
+            "int f() { switch (Point { 1, 2 }).x { case 0: return 0; default: return 1; } }",
+        );
+        match stmt {
+            Stmt::Switch { scrutinee, .. } => match scrutinee {
+                Expr::Field { object, field, .. } => {
+                    assert_eq!(field, "x");
+                    match *object {
+                        Expr::StructLiteral {
+                            type_name: Some((name, _)),
+                            fields: StructLiteralFields::Positional(values),
+                            ..
+                        } => {
+                            assert_eq!(name, "Point");
+                            assert_eq!(values.len(), 2);
+                        }
+                        other => panic!("expected explicit literal object, got {:?}", other),
+                    }
+                }
+                other => panic!("expected field scrutinee, got {:?}", other),
+            },
+            other => panic!("expected switch, got {:?}", other),
+        }
     }
 
     #[test]
