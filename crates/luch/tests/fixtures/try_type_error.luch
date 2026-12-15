@@ -1,0 +1,12 @@
+Result<int, int> produce() {
+    return Ok(1);
+}
+
+Result<int, string> load() {
+    int n = try produce();
+    return n;
+}
+
+int main() {
+    return 0;
+}

@@ -298,3 +298,61 @@ fn check_reports_m3_utf8_crlf_error() {
     );
     assert!(err.contains(&expected), "stderr was {err:?}");
 }
+
+#[test]
+fn runs_m4_errors_fixture() {
+    let path = fixture("errors.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        stdout(&out),
+        "err:zero\nerr:negative\nerr:generic\n7\n9\n12\n"
+    );
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn runs_m4_try_catch_fixture() {
+    let path = fixture("try_catch.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "caughtdone0ret425innerouter5");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn runs_m4_error_drop_order_fixture() {
+    let path = fixture("error_drop_order.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "d2\nd1\nh\nd4\nd3\nbad\nd5\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn check_reports_m4_try_type_error() {
+    let path = fixture("try_type_error.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let expected = format!(
+        "{}:6:13: error: try error type int does not match function 'load' error type string",
+        path.display()
+    );
+    assert!(err.contains(&expected), "stderr was {err:?}");
+}
+
+#[test]
+fn check_reports_m4_utf8_crlf_error() {
+    let path = fixture("m4_utf8_error.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let expected = format!(
+        "{}:3:5: error: return expression must have success type 'int' or error type 'string', found 'bool'",
+        path.display()
+    );
+    assert!(err.contains(&expected), "stderr was {err:?}");
+}
