@@ -20,20 +20,75 @@ enum Value {
     Bool(bool),
     Str(String),
     Struct {
-        fields: Vec<(String, Value)>,
+        type_name: String,
+        fields: Vec<(String, Option<Value>)>,
     },
     Enum {
         type_name: String,
         variant: String,
-        payload: Vec<Value>,
+        payload: Vec<Option<Value>>,
     },
     Unit,
 }
 
 #[derive(Clone, Debug)]
-struct Binding {
+enum PlaceStep {
+    Field(usize),
+    Payload(usize),
+}
+
+#[derive(Clone, Debug)]
+struct PlaceRef {
+    slot: usize,
+    path: Vec<PlaceStep>,
+}
+
+#[derive(Clone, Debug)]
+enum BindingRef {
+    Owned(usize),
+    ReadOnly(usize),
+    Borrowed { place: PlaceRef, mutable: bool },
+}
+
+#[derive(Clone, Debug)]
+struct VarBinding {
+    binding: BindingRef,
+    ty: Type,
+}
+
+#[derive(Debug)]
+struct Scope {
+    vars: HashMap<String, VarBinding>,
+    owned: Vec<usize>,
+    read_only: Vec<usize>,
+}
+
+impl Scope {
+    fn new() -> Self {
+        Scope {
+            vars: HashMap::new(),
+            owned: Vec::new(),
+            read_only: Vec::new(),
+        }
+    }
+}
+
+enum CallArg {
+    Owned(Value),
+    BorrowRead(PlaceRef),
+    BorrowMut(PlaceRef),
+}
+
+enum BindingMode {
+    Owned,
+    ReadOnly,
+}
+
+struct MatchBinding {
+    name: String,
     value: Value,
     ty: Type,
+    mode: BindingMode,
 }
 
 enum Flow {
@@ -42,6 +97,17 @@ enum Flow {
 }
 
 pub fn run(program: &Program) -> Result<RunResult, Diagnostic> {
+    let program = program.clone();
+    let handle = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || run_inner(&program))
+        .map_err(|_| runtime_error(Span::new(0, 0), "cannot start interpreter"))?;
+    handle
+        .join()
+        .map_err(|_| runtime_error(Span::new(0, 0), "interpreter panicked"))?
+}
+
+fn run_inner(program: &Program) -> Result<RunResult, Diagnostic> {
     let main_fn = match program.functions.iter().find(|f| f.name == "main") {
         Some(f) => f,
         None => return Err(Diagnostic::new(Span::new(0, 0), "missing main function")),
@@ -56,11 +122,19 @@ pub fn run(program: &Program) -> Result<RunResult, Diagnostic> {
         return Err(Diagnostic::new(Span::new(0, 0), "main must return int"));
     }
 
-    let functions: HashMap<&str, &Function> = program
-        .functions
-        .iter()
-        .map(|f| (f.name.as_str(), f))
-        .collect();
+    let mut functions: HashMap<&str, &Function> = HashMap::new();
+    let mut drops: HashMap<&str, &Function> = HashMap::new();
+    for f in &program.functions {
+        if f.name == "drop" {
+            if let Some(p) = f.params.first() {
+                if let Type::Named(name) = &p.ty {
+                    drops.insert(name.as_str(), f);
+                }
+            }
+            continue;
+        }
+        functions.insert(f.name.as_str(), f);
+    }
     let mut structs: HashMap<&str, &StructDecl> = HashMap::new();
     let mut enums: HashMap<&str, &EnumDecl> = HashMap::new();
     for decl in &program.types {
@@ -75,13 +149,16 @@ pub fn run(program: &Program) -> Result<RunResult, Diagnostic> {
     }
     let mut interp = Interpreter {
         functions,
+        drops,
         structs,
         enums,
         output: String::new(),
         depth: 0,
         current_ret: None,
+        slots: Vec::new(),
+        temps: Vec::new(),
     };
-    let value = interp.call_function(main_fn, Vec::new())?;
+    let value = interp.call_function(main_fn, Vec::new(), Span::new(0, 0))?;
     let exit_code = match value {
         Value::Int(n) => n as i32,
         _ => return Err(runtime_error(Span::new(0, 0), "main did not return int")),
@@ -94,37 +171,347 @@ pub fn run(program: &Program) -> Result<RunResult, Diagnostic> {
 
 struct Interpreter<'a> {
     functions: HashMap<&'a str, &'a Function>,
+    drops: HashMap<&'a str, &'a Function>,
     structs: HashMap<&'a str, &'a StructDecl>,
     enums: HashMap<&'a str, &'a EnumDecl>,
     output: String,
     depth: usize,
     current_ret: Option<Type>,
+    slots: Vec<Option<Value>>,
+    temps: Vec<usize>,
 }
 
 impl<'a> Interpreter<'a> {
-    fn call_function(&mut self, func: &Function, args: Vec<Value>) -> Result<Value, Diagnostic> {
+    fn is_copyable(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Int | Type::Bool | Type::String => true,
+            Type::Void => false,
+            Type::Named(name) => {
+                if self.drops.contains_key(name.as_str()) {
+                    return false;
+                }
+                if let Some(s) = self.structs.get(name.as_str()) {
+                    return s.fields.iter().all(|f| self.is_copyable(&f.ty));
+                }
+                if let Some(e) = self.enums.get(name.as_str()) {
+                    return e
+                        .variants
+                        .iter()
+                        .all(|v| v.fields.iter().all(|f| self.is_copyable(&f.ty)));
+                }
+                false
+            }
+        }
+    }
+
+    fn alloc_slot(&mut self, value: Option<Value>) -> usize {
+        let id = self.slots.len();
+        self.slots.push(value);
+        id
+    }
+
+    fn alloc_temp(&mut self, value: Value) -> PlaceRef {
+        let id = self.alloc_slot(Some(value));
+        self.temps.push(id);
+        PlaceRef {
+            slot: id,
+            path: Vec::new(),
+        }
+    }
+
+    fn get_at(&self, place: &PlaceRef) -> Option<&Value> {
+        get_at_slots(&self.slots, place.slot, &place.path)
+    }
+
+    fn get_cloned_at(&self, place: &PlaceRef) -> Option<Value> {
+        self.get_at(place).cloned()
+    }
+
+    fn take_at(&mut self, place: &PlaceRef) -> Option<Value> {
+        take_at_slots(&mut self.slots, place.slot, &place.path)
+    }
+
+    fn put_at(&mut self, place: &PlaceRef, value: Value) -> Result<(), Diagnostic> {
+        if place.path.is_empty() {
+            if let Some(slot) = self.slots.get_mut(place.slot) {
+                *slot = Some(value);
+                return Ok(());
+            }
+            return Err(internal_error(Span::new(0, 0)));
+        }
+        let Some(root) = self.slots.get_mut(place.slot) else {
+            return Err(internal_error(Span::new(0, 0)));
+        };
+        if put_into_option(root, &place.path, value) {
+            Ok(())
+        } else {
+            Err(internal_error(Span::new(0, 0)))
+        }
+    }
+
+    fn drop_temps_since(&mut self, checkpoint: usize) -> Result<(), Diagnostic> {
+        while self.temps.len() > checkpoint {
+            let id = self.temps.pop().unwrap();
+            if let Some(value) = self.slots.get_mut(id).and_then(|s| s.take()) {
+                self.drop_value(value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn pop_scope(&mut self, scopes: &mut Vec<Scope>) -> Result<(), Diagnostic> {
+        let scope = match scopes.pop() {
+            Some(s) => s,
+            None => return Err(internal_error(Span::new(0, 0))),
+        };
+        for id in scope.owned.into_iter().rev() {
+            if let Some(value) = self.slots.get_mut(id).and_then(|s| s.take()) {
+                self.drop_value(value)?;
+            }
+        }
+        for id in scope.read_only {
+            if let Some(slot) = self.slots.get_mut(id) {
+                *slot = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn discard_scope(&mut self, scopes: &mut Vec<Scope>) {
+        if let Some(scope) = scopes.pop() {
+            for id in scope.owned.into_iter().chain(scope.read_only) {
+                if let Some(slot) = self.slots.get_mut(id) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn drop_value(&mut self, value: Value) -> Result<(), Diagnostic> {
+        match value {
+            Value::Struct { type_name, fields } => {
+                if let Some(drop_fn) = self.drops.get(type_name.as_str()).copied() {
+                    let slot = self.alloc_slot(Some(Value::Struct {
+                        type_name: type_name.clone(),
+                        fields,
+                    }));
+                    let place = PlaceRef {
+                        slot,
+                        path: Vec::new(),
+                    };
+                    let result =
+                        self.call_function(drop_fn, vec![CallArg::BorrowMut(place)], drop_fn.span);
+                    if let Err(err) = result {
+                        if let Some(slot) = self.slots.get_mut(slot) {
+                            *slot = None;
+                        }
+                        return Err(err);
+                    }
+                    let updated = self.slots.get_mut(slot).and_then(|s| s.take());
+                    match updated {
+                        Some(Value::Struct { fields, .. }) => {
+                            for (_, field) in fields.into_iter().rev() {
+                                if let Some(value) = field {
+                                    self.drop_value(value)?;
+                                }
+                            }
+                            Ok(())
+                        }
+                        _ => Err(internal_error(drop_fn.span)),
+                    }
+                } else {
+                    for (_, field) in fields.into_iter().rev() {
+                        if let Some(value) = field {
+                            self.drop_value(value)?;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            Value::Enum {
+                type_name,
+                variant,
+                payload,
+            } => {
+                if let Some(drop_fn) = self.drops.get(type_name.as_str()).copied() {
+                    let slot = self.alloc_slot(Some(Value::Enum {
+                        type_name: type_name.clone(),
+                        variant: variant.clone(),
+                        payload,
+                    }));
+                    let place = PlaceRef {
+                        slot,
+                        path: Vec::new(),
+                    };
+                    let result =
+                        self.call_function(drop_fn, vec![CallArg::BorrowMut(place)], drop_fn.span);
+                    if let Err(err) = result {
+                        if let Some(slot) = self.slots.get_mut(slot) {
+                            *slot = None;
+                        }
+                        return Err(err);
+                    }
+                    let updated = self.slots.get_mut(slot).and_then(|s| s.take());
+                    match updated {
+                        Some(Value::Enum { payload, .. }) => {
+                            for field in payload.into_iter().rev() {
+                                if let Some(value) = field {
+                                    self.drop_value(value)?;
+                                }
+                            }
+                            Ok(())
+                        }
+                        _ => Err(internal_error(drop_fn.span)),
+                    }
+                } else {
+                    for field in payload.into_iter().rev() {
+                        if let Some(value) = field {
+                            self.drop_value(value)?;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn place_of_binding(binding: &BindingRef) -> PlaceRef {
+        match binding {
+            BindingRef::Owned(id) | BindingRef::ReadOnly(id) => PlaceRef {
+                slot: *id,
+                path: Vec::new(),
+            },
+            BindingRef::Borrowed { place, .. } => place.clone(),
+        }
+    }
+
+    fn place_of_expr(
+        &self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        scopes: &[Scope],
+    ) -> Option<PlaceRef> {
+        match expr {
+            Expr::Ident(name, _) => {
+                if let Some(Type::Named(enum_name)) = expected {
+                    if let Some(e) = self.enums.get(enum_name.as_str()) {
+                        if e.variants.iter().any(|v| v.name == *name) {
+                            return None;
+                        }
+                    }
+                }
+                let var = lookup_var_binding(scopes, name)?;
+                Some(Self::place_of_binding(&var.binding))
+            }
+            Expr::Field { object, field, .. } => {
+                if let Expr::Ident(base, _) = object.as_ref() {
+                    if self.enums.contains_key(base.as_str()) {
+                        return None;
+                    }
+                }
+                let mut place = self.place_of_expr(object, None, scopes)?;
+                let index = match self.get_at(&place)? {
+                    Value::Struct { fields, .. } => {
+                        fields.iter().position(|(name, _)| name == field)?
+                    }
+                    _ => return None,
+                };
+                place.path.push(PlaceStep::Field(index));
+                Some(place)
+            }
+            _ => None,
+        }
+    }
+
+    fn call_function(
+        &mut self,
+        func: &'a Function,
+        args: Vec<CallArg>,
+        call_span: Span,
+    ) -> Result<Value, Diagnostic> {
         if self.depth >= MAX_CALL_DEPTH {
             return Err(runtime_error(func.span, "stack overflow"));
         }
         if func.params.len() != args.len() {
-            return Err(runtime_error(func.span, "wrong number of arguments"));
+            return Err(runtime_error(call_span, "wrong number of arguments"));
         }
         self.depth += 1;
         let previous_ret = self.current_ret.replace(func.ret.clone());
-        let mut scopes: Vec<HashMap<String, Binding>> = vec![HashMap::new()];
-        for (param, value) in func.params.iter().zip(args.into_iter()) {
-            scopes[0].insert(
-                param.name.clone(),
-                Binding {
-                    value,
-                    ty: param.ty.clone(),
-                },
-            );
+        let mut scopes: Vec<Scope> = Vec::new();
+        let mut param_scope = Scope::new();
+        for (param, arg) in func.params.iter().zip(args.into_iter()) {
+            match param.convention {
+                ParamConvention::ReadOnly => {
+                    let place = match arg {
+                        CallArg::BorrowRead(place) => place,
+                        _ => return Err(internal_error(call_span)),
+                    };
+                    param_scope.vars.insert(
+                        param.name.clone(),
+                        VarBinding {
+                            binding: BindingRef::Borrowed {
+                                place,
+                                mutable: false,
+                            },
+                            ty: param.ty.clone(),
+                        },
+                    );
+                }
+                ParamConvention::Inout => {
+                    let place = match arg {
+                        CallArg::BorrowMut(place) => place,
+                        _ => return Err(internal_error(call_span)),
+                    };
+                    param_scope.vars.insert(
+                        param.name.clone(),
+                        VarBinding {
+                            binding: BindingRef::Borrowed {
+                                place,
+                                mutable: true,
+                            },
+                            ty: param.ty.clone(),
+                        },
+                    );
+                }
+                ParamConvention::Take => {
+                    let value = match arg {
+                        CallArg::Owned(value) => value,
+                        _ => return Err(internal_error(call_span)),
+                    };
+                    let id = self.alloc_slot(Some(value));
+                    param_scope.owned.push(id);
+                    param_scope.vars.insert(
+                        param.name.clone(),
+                        VarBinding {
+                            binding: BindingRef::Owned(id),
+                            ty: param.ty.clone(),
+                        },
+                    );
+                }
+            }
         }
-        let result = match self.exec_block(&func.body, &mut scopes) {
-            Ok(Flow::Return(value)) => Ok(value),
-            Ok(Flow::Normal) => Ok(Value::Unit),
-            Err(err) => Err(err),
+        scopes.push(param_scope);
+        let body_result = self.exec_block(&func.body, &mut scopes);
+        let result = match body_result {
+            Ok(Flow::Return(value)) => {
+                let pop = self.pop_scope(&mut scopes);
+                match pop {
+                    Ok(()) => Ok(value),
+                    Err(err) => Err(err),
+                }
+            }
+            Ok(Flow::Normal) => {
+                let pop = self.pop_scope(&mut scopes);
+                match pop {
+                    Ok(()) => Ok(Value::Unit),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => {
+                self.discard_scope(&mut scopes);
+                Err(err)
+            }
         };
         self.current_ret = previous_ret;
         self.depth -= 1;
@@ -167,25 +554,41 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn exec_block(
-        &mut self,
-        block: &Block,
-        scopes: &mut Vec<HashMap<String, Binding>>,
-    ) -> Result<Flow, Diagnostic> {
+    fn exec_block(&mut self, block: &Block, scopes: &mut Vec<Scope>) -> Result<Flow, Diagnostic> {
         self.exec_stmts_with_bindings(&block.stmts, scopes, Vec::new())
     }
 
     fn exec_stmts_with_bindings(
         &mut self,
         stmts: &[Stmt],
-        scopes: &mut Vec<HashMap<String, Binding>>,
-        bindings: Vec<(String, Binding)>,
+        scopes: &mut Vec<Scope>,
+        bindings: Vec<MatchBinding>,
     ) -> Result<Flow, Diagnostic> {
-        scopes.push(HashMap::new());
-        {
+        scopes.push(Scope::new());
+        for binding in bindings {
+            let id = self.alloc_slot(Some(binding.value));
             let scope = scopes.last_mut().unwrap();
-            for (name, binding) in bindings {
-                scope.insert(name, binding);
+            match binding.mode {
+                BindingMode::Owned => {
+                    scope.owned.push(id);
+                    scope.vars.insert(
+                        binding.name,
+                        VarBinding {
+                            binding: BindingRef::Owned(id),
+                            ty: binding.ty,
+                        },
+                    );
+                }
+                BindingMode::ReadOnly => {
+                    scope.read_only.push(id);
+                    scope.vars.insert(
+                        binding.name,
+                        VarBinding {
+                            binding: BindingRef::ReadOnly(id),
+                            ty: binding.ty,
+                        },
+                    );
+                }
             }
         }
         let mut result = Ok(Flow::Normal);
@@ -202,14 +605,31 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        scopes.pop();
+        match result {
+            Ok(flow) => {
+                self.pop_scope(scopes)?;
+                Ok(flow)
+            }
+            Err(err) => {
+                self.discard_scope(scopes);
+                Err(err)
+            }
+        }
+    }
+
+    fn exec_stmt(&mut self, stmt: &Stmt, scopes: &mut Vec<Scope>) -> Result<Flow, Diagnostic> {
+        let checkpoint = self.temps.len();
+        let result = self.exec_stmt_inner(stmt, scopes);
+        if result.is_ok() {
+            self.drop_temps_since(checkpoint)?;
+        }
         result
     }
 
-    fn exec_stmt(
+    fn exec_stmt_inner(
         &mut self,
         stmt: &Stmt,
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &mut Vec<Scope>,
     ) -> Result<Flow, Diagnostic> {
         match stmt {
             Stmt::Let {
@@ -218,136 +638,115 @@ impl<'a> Interpreter<'a> {
                 init,
                 span,
                 ..
-            } => self.exec_let(ty, name, init, *span, scopes),
+            } => {
+                let value = self.eval_owned_expr(init, Some(ty), scopes)?;
+                let id = self.alloc_slot(Some(value));
+                let scope = scopes.last_mut().ok_or_else(|| internal_error(*span))?;
+                scope.owned.push(id);
+                scope.vars.insert(
+                    name.clone(),
+                    VarBinding {
+                        binding: BindingRef::Owned(id),
+                        ty: ty.clone(),
+                    },
+                );
+                Ok(Flow::Normal)
+            }
             Stmt::Assign {
                 target,
                 value,
                 span,
-            } => self.exec_assign(target, value, *span, scopes),
-            Stmt::Return { value, .. } => self.exec_return(value, scopes),
+            } => {
+                let (place, target_ty) = self.resolve_lvalue(target, scopes)?;
+                let new_value = self.eval_owned_expr(value, Some(&target_ty), scopes)?;
+                if let Some(old) = self.take_at(&place) {
+                    self.drop_value(old)?;
+                }
+                self.put_at(&place, new_value)
+                    .map_err(|_| internal_error(*span))?;
+                Ok(Flow::Normal)
+            }
+            Stmt::Return { value, .. } => match value {
+                Some(expr) => {
+                    let ret = self.current_ret.clone();
+                    let expected = ret.as_ref().filter(|t| **t != Type::Void);
+                    let value = self.eval_owned_expr(expr, expected, scopes)?;
+                    Ok(Flow::Return(value))
+                }
+                None => Ok(Flow::Return(Value::Unit)),
+            },
             Stmt::If(ifstmt) => self.exec_if(ifstmt, scopes),
-            Stmt::While { cond, body, span } => self.exec_while(cond, body, *span, scopes),
+            Stmt::While { cond, body, span } => {
+                loop {
+                    let checkpoint = self.temps.len();
+                    let cond_value = self.eval_expr(cond, None, scopes)?;
+                    let truthy = match cond_value {
+                        Value::Bool(b) => b,
+                        _ => return Err(internal_error(*span)),
+                    };
+                    self.drop_temps_since(checkpoint)?;
+                    if !truthy {
+                        break;
+                    }
+                    match self.exec_block(body, scopes)? {
+                        Flow::Return(value) => return Ok(Flow::Return(value)),
+                        Flow::Normal => {}
+                    }
+                }
+                Ok(Flow::Normal)
+            }
             Stmt::Switch {
                 scrutinee, arms, ..
             } => self.exec_switch(scrutinee, arms, scopes),
             Stmt::Block(block) => self.exec_block(block, scopes),
             Stmt::Expr(expr) => {
-                self.eval_expr(expr, None, scopes)?;
+                let value = self.eval_expr(expr, None, scopes)?;
+                self.drop_value(value)?;
                 Ok(Flow::Normal)
             }
         }
     }
 
-    fn exec_let(
-        &mut self,
-        ty: &Type,
-        name: &str,
-        init: &Expr,
-        span: Span,
-        scopes: &mut Vec<HashMap<String, Binding>>,
-    ) -> Result<Flow, Diagnostic> {
-        let value = self.eval_expr(init, Some(ty), scopes)?;
-        match scopes.last_mut() {
-            Some(scope) => {
-                scope.insert(
-                    name.to_string(),
-                    Binding {
-                        value,
-                        ty: ty.clone(),
-                    },
-                );
-            }
-            None => return Err(internal_error(span)),
-        }
-        Ok(Flow::Normal)
-    }
-
-    fn exec_assign(
-        &mut self,
+    fn resolve_lvalue(
+        &self,
         target: &LValue,
-        value: &Expr,
-        span: Span,
-        scopes: &mut Vec<HashMap<String, Binding>>,
-    ) -> Result<Flow, Diagnostic> {
-        let root_binding = scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(&target.root).cloned());
-        let Some(root_binding) = root_binding else {
-            return Err(runtime_error(
-                span,
+        scopes: &[Scope],
+    ) -> Result<(PlaceRef, Type), Diagnostic> {
+        let var = lookup_var_binding(scopes, &target.root).ok_or_else(|| {
+            runtime_error(
+                target.root_span,
                 &format!("undefined variable '{}'", target.root),
-            ));
-        };
-        let target_ty = if target.fields.is_empty() {
-            root_binding.ty.clone()
-        } else {
-            self.field_path_type(&root_binding.ty, &target.fields, span)?
-        };
-        let new_value = self.eval_expr(value, Some(&target_ty), scopes)?;
-        let scope_idx = scopes
-            .iter()
-            .rposition(|scope| scope.contains_key(&target.root))
-            .ok_or_else(|| internal_error(span))?;
-        if target.fields.is_empty() {
-            scopes[scope_idx].insert(
-                target.root.clone(),
-                Binding {
-                    value: new_value,
-                    ty: target_ty,
-                },
-            );
-        } else {
-            let binding = scopes[scope_idx].get_mut(&target.root).unwrap();
-            set_field_path(&mut binding.value, &target.fields, new_value, span)?;
+            )
+        })?;
+        if matches!(var.binding, BindingRef::Borrowed { mutable: false, .. }) {
+            return Err(internal_error(target.span));
         }
-        Ok(Flow::Normal)
-    }
-
-    fn exec_return(
-        &mut self,
-        value: &Option<Expr>,
-        scopes: &mut Vec<HashMap<String, Binding>>,
-    ) -> Result<Flow, Diagnostic> {
-        match value {
-            Some(expr) => {
-                let ret = self.current_ret.clone();
-                let expected = ret.as_ref().filter(|t| **t != Type::Void);
-                Ok(Flow::Return(self.eval_expr(expr, expected, scopes)?))
-            }
-            None => Ok(Flow::Return(Value::Unit)),
-        }
-    }
-
-    fn exec_while(
-        &mut self,
-        cond: &Expr,
-        body: &Block,
-        span: Span,
-        scopes: &mut Vec<HashMap<String, Binding>>,
-    ) -> Result<Flow, Diagnostic> {
-        loop {
-            let cond_value = self.eval_expr(cond, None, scopes)?;
-            let truthy = match cond_value {
-                Value::Bool(b) => b,
-                _ => return Err(internal_error(span)),
+        let mut place = Self::place_of_binding(&var.binding);
+        let mut ty = var.ty.clone();
+        for step in &target.fields {
+            let Type::Named(name) = &ty else {
+                return Err(internal_error(step.span));
             };
-            if !truthy {
-                break;
-            }
-            match self.exec_block(body, scopes)? {
-                Flow::Return(value) => return Ok(Flow::Return(value)),
-                Flow::Normal => {}
-            }
+            let decl = self
+                .structs
+                .get(name.as_str())
+                .copied()
+                .ok_or_else(|| internal_error(step.span))?;
+            let Some((index, field)) = decl
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.name == step.name)
+            else {
+                return Err(internal_error(step.span));
+            };
+            place.path.push(PlaceStep::Field(index));
+            ty = field.ty.clone();
         }
-        Ok(Flow::Normal)
+        Ok((place, ty))
     }
 
-    fn exec_if(
-        &mut self,
-        ifstmt: &IfStmt,
-        scopes: &mut Vec<HashMap<String, Binding>>,
-    ) -> Result<Flow, Diagnostic> {
+    fn exec_if(&mut self, ifstmt: &IfStmt, scopes: &mut Vec<Scope>) -> Result<Flow, Diagnostic> {
         match &ifstmt.cond {
             IfCond::Expr(cond) => {
                 let cond_value = self.eval_expr(cond, None, scopes)?;
@@ -362,8 +761,9 @@ impl<'a> Interpreter<'a> {
                 }
             }
             IfCond::Is { expr, pattern, .. } => {
-                let scrutinee = self.eval_expr(expr, None, scopes)?;
-                if let Some(bindings) = self.match_pattern(pattern, &scrutinee, scopes)? {
+                let place = self.eval_scrutinee_place(expr, scopes)?;
+                let bindings = self.match_pattern(pattern, &place, scopes)?;
+                if let Some(bindings) = bindings {
                     self.exec_stmts_with_bindings(&ifstmt.then_block.stmts, scopes, bindings)
                 } else {
                     self.exec_else(&ifstmt.else_branch, scopes)
@@ -375,7 +775,7 @@ impl<'a> Interpreter<'a> {
     fn exec_else(
         &mut self,
         else_branch: &Option<ElseBranch>,
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &mut Vec<Scope>,
     ) -> Result<Flow, Diagnostic> {
         match else_branch {
             Some(ElseBranch::Else(block)) => self.exec_block(block, scopes),
@@ -384,13 +784,28 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    fn eval_scrutinee_place(
+        &mut self,
+        expr: &Expr,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<PlaceRef, Diagnostic> {
+        if let Some(place) = self.place_of_expr(expr, None, scopes) {
+            if self.get_at(&place).is_none() {
+                return Err(internal_error(expr_span(expr)));
+            }
+            return Ok(place);
+        }
+        let value = self.eval_expr(expr, None, scopes)?;
+        Ok(self.alloc_temp(value))
+    }
+
     fn exec_switch(
         &mut self,
         scrutinee: &Expr,
         arms: &[SwitchArm],
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &mut Vec<Scope>,
     ) -> Result<Flow, Diagnostic> {
-        let value = self.eval_expr(scrutinee, None, scopes)?;
+        let place = self.eval_scrutinee_place(scrutinee, scopes)?;
         let mut default_arm: Option<&SwitchArm> = None;
         for arm in arms {
             if arm.is_default {
@@ -400,7 +815,7 @@ impl<'a> Interpreter<'a> {
                 continue;
             }
             for pattern in &arm.patterns {
-                if let Some(bindings) = self.match_pattern(pattern, &value, scopes)? {
+                if let Some(bindings) = self.match_pattern(pattern, &place, scopes)? {
                     return self.exec_stmts_with_bindings(&arm.body, scopes, bindings);
                 }
             }
@@ -412,11 +827,15 @@ impl<'a> Interpreter<'a> {
     }
 
     fn match_pattern(
-        &self,
+        &mut self,
         pattern: &Pattern,
-        value: &Value,
-        scopes: &[HashMap<String, Binding>],
-    ) -> Result<Option<Vec<(String, Binding)>>, Diagnostic> {
+        place: &PlaceRef,
+        scopes: &[Scope],
+    ) -> Result<Option<Vec<MatchBinding>>, Diagnostic> {
+        let snapshot = self
+            .get_at(place)
+            .cloned()
+            .ok_or_else(|| internal_error(pattern.span))?;
         match &pattern.kind {
             PatternKind::Literal(literal) => {
                 let literal_value = match literal {
@@ -424,13 +843,13 @@ impl<'a> Interpreter<'a> {
                     Literal::Bool(b) => Value::Bool(*b),
                     Literal::Str(s) => Value::Str(s.clone()),
                 };
-                if values_equal(&literal_value, value) {
+                if values_equal(&literal_value, &snapshot) {
                     Ok(Some(Vec::new()))
                 } else {
                     Ok(None)
                 }
             }
-            PatternKind::Name(name) => match value {
+            PatternKind::Name(name) => match &snapshot {
                 Value::Enum {
                     variant, payload, ..
                 } => {
@@ -441,12 +860,13 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 _ => {
-                    let binding = scopes
-                        .iter()
-                        .rev()
-                        .find_map(|scope| scope.get(name))
+                    let var = lookup_var_binding(scopes, name)
                         .ok_or_else(|| internal_error(pattern.span))?;
-                    if values_equal(&binding.value, value) {
+                    let place = Self::place_of_binding(&var.binding);
+                    let binding_value = self
+                        .get_cloned_at(&place)
+                        .ok_or_else(|| internal_error(pattern.span))?;
+                    if values_equal(&binding_value, &snapshot) {
                         Ok(Some(Vec::new()))
                     } else {
                         Ok(None)
@@ -463,7 +883,7 @@ impl<'a> Interpreter<'a> {
                     type_name,
                     variant: value_variant,
                     payload,
-                } = value
+                } = &snapshot
                 else {
                     return Err(internal_error(pattern.span));
                 };
@@ -490,43 +910,67 @@ impl<'a> Interpreter<'a> {
                 }
                 let mut out = Vec::with_capacity(bindings.len());
                 for (i, binding) in bindings.iter().enumerate() {
-                    out.push((
-                        binding.name.clone(),
-                        Binding {
-                            value: payload[i].clone(),
-                            ty: variant_decl.fields[i].ty.clone(),
-                        },
-                    ));
+                    let field = &variant_decl.fields[i];
+                    if binding.is_take {
+                        let mut payload_place = place.clone();
+                        payload_place.path.push(PlaceStep::Payload(i));
+                        let value = self
+                            .take_at(&payload_place)
+                            .ok_or_else(|| internal_error(pattern.span))?;
+                        out.push(MatchBinding {
+                            name: binding.name.clone(),
+                            value,
+                            ty: field.ty.clone(),
+                            mode: BindingMode::Owned,
+                        });
+                    } else {
+                        let value = payload[i]
+                            .clone()
+                            .ok_or_else(|| internal_error(pattern.span))?;
+                        let mode = if self.is_copyable(&field.ty) {
+                            BindingMode::Owned
+                        } else {
+                            BindingMode::ReadOnly
+                        };
+                        out.push(MatchBinding {
+                            name: binding.name.clone(),
+                            value,
+                            ty: field.ty.clone(),
+                            mode,
+                        });
+                    }
                 }
                 Ok(Some(out))
             }
         }
     }
 
-    fn field_path_type(
-        &self,
-        root_ty: &Type,
-        fields: &[FieldStep],
-        span: Span,
-    ) -> Result<Type, Diagnostic> {
-        let mut current = root_ty.clone();
-        for step in fields {
-            let Type::Named(name) = &current else {
-                return Err(internal_error(step.span));
-            };
-            let decl = self
-                .structs
-                .get(name.as_str())
-                .copied()
-                .ok_or_else(|| internal_error(span))?;
-            let field = decl
-                .fields
-                .iter()
-                .find(|f| f.name == step.name)
-                .ok_or_else(|| internal_error(step.span))?;
-            current = field.ty.clone();
+    fn eval_owned_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<Value, Diagnostic> {
+        if let Some(ty) = expected {
+            if !self.is_copyable(ty) {
+                return self.eval_move_expr(expr, expected, scopes);
+            }
         }
-        Ok(current)
+        self.eval_expr(expr, expected, scopes)
+    }
+
+    fn eval_move_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<Value, Diagnostic> {
+        if let Some(place) = self.place_of_expr(expr, expected, scopes) {
+            return self
+                .take_at(&place)
+                .ok_or_else(|| internal_error(expr_span(expr)));
+        }
+        self.eval_expr(expr, expected, scopes)
     }
 
     fn eval_variant(
@@ -535,7 +979,7 @@ impl<'a> Interpreter<'a> {
         variant: &VariantDecl,
         args: &[Expr],
         span: Span,
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
         if args.len() != variant.fields.len() {
             return Err(internal_error(span));
@@ -543,7 +987,7 @@ impl<'a> Interpreter<'a> {
         let mut payload = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             let ty = variant.fields[i].ty.clone();
-            payload.push(self.eval_expr(arg, Some(&ty), scopes)?);
+            payload.push(Some(self.eval_owned_expr(arg, Some(&ty), scopes)?));
         }
         Ok(Value::Enum {
             type_name: enum_name.to_string(),
@@ -556,7 +1000,7 @@ impl<'a> Interpreter<'a> {
         &mut self,
         expr: &Expr,
         expected: Option<&Type>,
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
         match expr {
             Expr::Int(n, _) => Ok(Value::Int(*n)),
@@ -578,17 +1022,45 @@ impl<'a> Interpreter<'a> {
             } => self.eval_field(object, field, *field_span, scopes),
             Expr::QualifiedCall {
                 type_name,
+                type_name_span,
                 variant,
+                variant_span,
                 args,
                 span,
-                ..
-            } => self.eval_qualified_call(type_name, variant, args, *span, scopes),
+            } => {
+                if let Some(decl) = self.enums.get(type_name.as_str()).copied() {
+                    let variant_decl = decl
+                        .variants
+                        .iter()
+                        .find(|v| v.name == *variant)
+                        .ok_or_else(|| internal_error(*span))?;
+                    return self.eval_variant(type_name, variant_decl, args, *span, scopes);
+                }
+                if lookup_var_binding(scopes, type_name).is_some() {
+                    let receiver = Expr::Ident(type_name.clone(), *type_name_span);
+                    return self.eval_method_call(
+                        &receiver,
+                        variant,
+                        *variant_span,
+                        args,
+                        *span,
+                        scopes,
+                    );
+                }
+                Err(internal_error(*span))
+            }
             Expr::StructLiteral {
                 type_name,
                 fields,
                 span,
             } => self.eval_struct_literal(type_name, fields, *span, expected, scopes),
-            Expr::MethodCall { span, .. } => Err(internal_error(*span)),
+            Expr::MethodCall {
+                receiver,
+                method,
+                method_span,
+                args,
+                span,
+            } => self.eval_method_call(receiver, method, *method_span, args, *span, scopes),
             Expr::Call { name, args, span } => self.eval_call(name, args, *span, expected, scopes),
         }
     }
@@ -598,7 +1070,7 @@ impl<'a> Interpreter<'a> {
         name: &str,
         span: Span,
         expected: Option<&Type>,
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &[Scope],
     ) -> Result<Value, Diagnostic> {
         if let Some(Type::Named(enum_name)) = expected {
             if let Some(decl) = self.enums.get(enum_name.as_str()).copied() {
@@ -614,11 +1086,11 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(name).map(|b| b.value.clone()))
-            .ok_or_else(|| runtime_error(span, &format!("undefined variable '{}'", name)))
+        let var = lookup_var_binding(scopes, name)
+            .ok_or_else(|| runtime_error(span, &format!("undefined variable '{}'", name)))?;
+        let place = Self::place_of_binding(&var.binding);
+        self.get_cloned_at(&place)
+            .ok_or_else(|| runtime_error(span, &format!("use of moved value '{}'", name)))
     }
 
     fn eval_unary(
@@ -626,7 +1098,7 @@ impl<'a> Interpreter<'a> {
         op: UnaryOp,
         expr: &Expr,
         span: Span,
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
         let value = self.eval_expr(expr, None, scopes)?;
         match (op, value) {
@@ -645,7 +1117,7 @@ impl<'a> Interpreter<'a> {
         left: &Expr,
         right: &Expr,
         span: Span,
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
         if matches!(op, BinaryOp::And) {
             let left_value = self.eval_expr(left, None, scopes)?;
@@ -733,7 +1205,7 @@ impl<'a> Interpreter<'a> {
         object: &Expr,
         field: &str,
         field_span: Span,
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
         if let Expr::Ident(base_name, _) = object {
             if let Some(decl) = self.enums.get(base_name.as_str()).copied() {
@@ -753,36 +1225,31 @@ impl<'a> Interpreter<'a> {
                 return Err(internal_error(field_span));
             }
         }
+        if let Some(mut place) = self.place_of_expr(object, None, scopes) {
+            let index = match self
+                .get_at(&place)
+                .ok_or_else(|| internal_error(field_span))?
+            {
+                Value::Struct { fields, .. } => fields
+                    .iter()
+                    .position(|(name, _)| name == field)
+                    .ok_or_else(|| internal_error(field_span))?,
+                _ => return Err(internal_error(field_span)),
+            };
+            place.path.push(PlaceStep::Field(index));
+            return self
+                .get_cloned_at(&place)
+                .ok_or_else(|| internal_error(field_span));
+        }
         let object_value = self.eval_expr(object, None, scopes)?;
         match object_value {
-            Value::Struct { fields } => fields
+            Value::Struct { fields, .. } => fields
                 .into_iter()
                 .find(|(name, _)| name == field)
-                .map(|(_, value)| value)
+                .and_then(|(_, value)| value)
                 .ok_or_else(|| internal_error(field_span)),
             _ => Err(internal_error(field_span)),
         }
-    }
-
-    fn eval_qualified_call(
-        &mut self,
-        type_name: &str,
-        variant: &str,
-        args: &[Expr],
-        span: Span,
-        scopes: &mut Vec<HashMap<String, Binding>>,
-    ) -> Result<Value, Diagnostic> {
-        let decl = self
-            .enums
-            .get(type_name)
-            .copied()
-            .ok_or_else(|| internal_error(span))?;
-        let variant_decl = decl
-            .variants
-            .iter()
-            .find(|v| v.name == variant)
-            .ok_or_else(|| internal_error(span))?;
-        self.eval_variant(type_name, variant_decl, args, span, scopes)
     }
 
     fn eval_struct_literal(
@@ -791,7 +1258,7 @@ impl<'a> Interpreter<'a> {
         fields: &StructLiteralFields,
         span: Span,
         expected: Option<&Type>,
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
         let struct_name = match type_name {
             Some((name, _)) => name.clone(),
@@ -812,7 +1279,7 @@ impl<'a> Interpreter<'a> {
                     let field = decl.fields.get(i).ok_or_else(|| internal_error(span))?;
                     let ty = field.ty.clone();
                     let name = field.name.clone();
-                    let value = self.eval_expr(value_expr, Some(&ty), scopes)?;
+                    let value = self.eval_owned_expr(value_expr, Some(&ty), scopes)?;
                     provided.insert(name, value);
                 }
             }
@@ -825,7 +1292,7 @@ impl<'a> Interpreter<'a> {
                         .ok_or_else(|| internal_error(span))?;
                     let ty = field.ty.clone();
                     let name = field.name.clone();
-                    let value = self.eval_expr(&named_field.value, Some(&ty), scopes)?;
+                    let value = self.eval_owned_expr(&named_field.value, Some(&ty), scopes)?;
                     provided.insert(name, value);
                 }
             }
@@ -843,9 +1310,12 @@ impl<'a> Interpreter<'a> {
                     None => return Err(internal_error(span)),
                 },
             };
-            out_fields.push((field.name.clone(), value));
+            out_fields.push((field.name.clone(), Some(value)));
         }
-        Ok(Value::Struct { fields: out_fields })
+        Ok(Value::Struct {
+            type_name: struct_name,
+            fields: out_fields,
+        })
     }
 
     fn eval_call(
@@ -854,7 +1324,7 @@ impl<'a> Interpreter<'a> {
         args: &[Expr],
         span: Span,
         expected: Option<&Type>,
-        scopes: &mut Vec<HashMap<String, Binding>>,
+        scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
         if let Some(Type::Named(enum_name)) = expected {
             if let Some(decl) = self.enums.get(enum_name.as_str()).copied() {
@@ -864,12 +1334,9 @@ impl<'a> Interpreter<'a> {
             }
         }
         if let Some(func) = self.functions.get(name).copied() {
-            let mut values = Vec::with_capacity(args.len());
-            for (i, arg) in args.iter().enumerate() {
-                let expected = func.params.get(i).map(|p| &p.ty);
-                values.push(self.eval_expr(arg, expected, scopes)?);
-            }
-            return self.call_function(func, values);
+            let arg_refs: Vec<&Expr> = args.iter().collect();
+            let call_args = self.prepare_call_args(func, &arg_refs, span, scopes)?;
+            return self.call_function(func, call_args, span);
         }
         if let Some(sig) = builtins::lookup(name) {
             let params = sig.params;
@@ -885,6 +1352,155 @@ impl<'a> Interpreter<'a> {
             &format!("undefined function '{}'", name),
         ))
     }
+
+    fn eval_method_call(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        method_span: Span,
+        args: &[Expr],
+        span: Span,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<Value, Diagnostic> {
+        let Some(func) = self.functions.get(method).copied() else {
+            return Err(runtime_error(
+                method_span,
+                &format!("undefined function '{}'", method),
+            ));
+        };
+        let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+        arg_refs.push(receiver);
+        arg_refs.extend(args.iter());
+        let call_args = self.prepare_call_args(func, &arg_refs, span, scopes)?;
+        self.call_function(func, call_args, span)
+    }
+
+    fn prepare_call_args(
+        &mut self,
+        func: &Function,
+        args: &[&Expr],
+        span: Span,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<Vec<CallArg>, Diagnostic> {
+        if func.params.len() != args.len() {
+            return Err(runtime_error(span, "wrong number of arguments"));
+        }
+        let mut out = Vec::with_capacity(args.len());
+        for (param, arg) in func.params.iter().zip(args.iter()) {
+            match param.convention {
+                ParamConvention::ReadOnly => {
+                    if let Some(place) = self.place_of_expr(arg, Some(&param.ty), scopes) {
+                        out.push(CallArg::BorrowRead(place));
+                    } else {
+                        let value = self.eval_expr(arg, Some(&param.ty), scopes)?;
+                        let place = self.alloc_temp(value);
+                        out.push(CallArg::BorrowRead(place));
+                    }
+                }
+                ParamConvention::Inout => {
+                    let place = self
+                        .place_of_expr(arg, Some(&param.ty), scopes)
+                        .ok_or_else(|| internal_error(expr_span(arg)))?;
+                    out.push(CallArg::BorrowMut(place));
+                }
+                ParamConvention::Take => {
+                    if let Some(place) = self.place_of_expr(arg, Some(&param.ty), scopes) {
+                        let value = self
+                            .take_at(&place)
+                            .ok_or_else(|| internal_error(expr_span(arg)))?;
+                        out.push(CallArg::Owned(value));
+                    } else {
+                        let value = self.eval_expr(arg, Some(&param.ty), scopes)?;
+                        out.push(CallArg::Owned(value));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn get_at_slots<'a>(
+    slots: &'a [Option<Value>],
+    slot: usize,
+    path: &[PlaceStep],
+) -> Option<&'a Value> {
+    let mut current = slots.get(slot)?.as_ref()?;
+    for step in path {
+        current = match (step, current) {
+            (PlaceStep::Field(i), Value::Struct { fields, .. }) => fields.get(*i)?.1.as_ref()?,
+            (PlaceStep::Payload(i), Value::Enum { payload, .. }) => payload.get(*i)?.as_ref()?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn take_at_slots(slots: &mut [Option<Value>], slot: usize, path: &[PlaceStep]) -> Option<Value> {
+    if path.is_empty() {
+        return slots.get_mut(slot)?.take();
+    }
+    let first = &path[0];
+    let rest = &path[1..];
+    let root = slots.get_mut(slot)?.as_mut()?;
+    match (first, root) {
+        (PlaceStep::Field(i), Value::Struct { fields, .. }) => {
+            let slot = &mut fields.get_mut(*i)?.1;
+            take_from_step(slot, rest)
+        }
+        (PlaceStep::Payload(i), Value::Enum { payload, .. }) => {
+            let slot = payload.get_mut(*i)?;
+            take_from_step(slot, rest)
+        }
+        _ => None,
+    }
+}
+
+fn take_from_step(slot: &mut Option<Value>, path: &[PlaceStep]) -> Option<Value> {
+    if path.is_empty() {
+        return slot.take();
+    }
+    let value = slot.as_mut()?;
+    let first = &path[0];
+    let rest = &path[1..];
+    match (first, value) {
+        (PlaceStep::Field(i), Value::Struct { fields, .. }) => {
+            let slot = &mut fields.get_mut(*i)?.1;
+            take_from_step(slot, rest)
+        }
+        (PlaceStep::Payload(i), Value::Enum { payload, .. }) => {
+            let slot = payload.get_mut(*i)?;
+            take_from_step(slot, rest)
+        }
+        _ => None,
+    }
+}
+
+fn put_into_option(slot: &mut Option<Value>, path: &[PlaceStep], value: Value) -> bool {
+    if path.is_empty() {
+        *slot = Some(value);
+        return true;
+    }
+    let Some(current) = slot.as_mut() else {
+        return false;
+    };
+    let first = &path[0];
+    let rest = &path[1..];
+    match (first, current) {
+        (PlaceStep::Field(i), Value::Struct { fields, .. }) => match fields.get_mut(*i) {
+            Some((_, slot)) => put_into_option(slot, rest, value),
+            None => false,
+        },
+        (PlaceStep::Payload(i), Value::Enum { payload, .. }) => match payload.get_mut(*i) {
+            Some(slot) => put_into_option(slot, rest, value),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn lookup_var_binding<'a>(scopes: &'a [Scope], name: &str) -> Option<&'a VarBinding> {
+    scopes.iter().rev().find_map(|scope| scope.vars.get(name))
 }
 
 fn const_value_to_value(value: ConstValue) -> Value {
@@ -892,33 +1508,6 @@ fn const_value_to_value(value: ConstValue) -> Value {
         ConstValue::Int(n) => Value::Int(n),
         ConstValue::Bool(b) => Value::Bool(b),
         ConstValue::Str(s) => Value::Str(s),
-    }
-}
-
-fn set_field_path(
-    value: &mut Value,
-    fields: &[FieldStep],
-    new_value: Value,
-    span: Span,
-) -> Result<(), Diagnostic> {
-    let Some((first, rest)) = fields.split_first() else {
-        *value = new_value;
-        return Ok(());
-    };
-    match value {
-        Value::Struct { fields: entries } => {
-            let entry = entries
-                .iter_mut()
-                .find(|(name, _)| *name == first.name)
-                .ok_or_else(|| internal_error(first.span))?;
-            if rest.is_empty() {
-                entry.1 = new_value;
-                Ok(())
-            } else {
-                set_field_path(&mut entry.1, rest, new_value, span)
-            }
-        }
-        _ => Err(internal_error(span)),
     }
 }
 
@@ -938,6 +1527,22 @@ fn runtime_error(span: Span, message: &str) -> Diagnostic {
 
 fn internal_error(span: Span) -> Diagnostic {
     runtime_error(span, "internal type mismatch")
+}
+
+fn expr_span(expr: &Expr) -> Span {
+    match expr {
+        Expr::Int(_, span)
+        | Expr::Bool(_, span)
+        | Expr::Str(_, span)
+        | Expr::Ident(_, span)
+        | Expr::Unary { span, .. }
+        | Expr::Binary { span, .. }
+        | Expr::Call { span, .. }
+        | Expr::Field { span, .. }
+        | Expr::QualifiedCall { span, .. }
+        | Expr::StructLiteral { span, .. }
+        | Expr::MethodCall { span, .. } => *span,
+    }
 }
 
 #[cfg(test)]
@@ -1203,6 +1808,182 @@ mod tests {
             run_src("enum E { A } int main() { E e = A; switch e { case A: return 1 / 0; } }",)
                 .unwrap_err(),
             "runtime error: division by zero"
+        );
+    }
+
+    fn output(src: &str) -> String {
+        run_src(src).unwrap().output
+    }
+
+    #[test]
+    fn inout_mutates_caller_places_and_forwards() {
+        let out = output(
+            "struct Point { int x; int y; } void scale(inout Point p, int k) { p.x = p.x * k; p.y = p.y * k; } void bump(inout int x) { x = x + 1; } void twice(inout int x) { bump(x); bump(x); } int main() { Point p = { 2, 3 }; scale(p, 4); bump(p.x); twice(p.y); print_int(p.x); print_int(p.y); return 0; }",
+        );
+        assert_eq!(out, "914");
+        let out = output(
+            "struct Point { int x; } struct I { Point p; } void inc(inout int x) { x = x + 1; } int main() { I o = { { 1 } }; inc(o.p.x); print_int(o.p.x); return 0; }",
+        );
+        assert_eq!(out, "2");
+    }
+
+    #[test]
+    fn plain_borrow_and_take_ownership() {
+        let out = output(
+            "struct F { int id; } void drop(inout F f) { print_string(\"drop\"); print_int(f.id); } void read(F f) { print_int(f.id); } void consume(take F f) { print_int(f.id); } int main() { F a = { 1 }; read(a); consume(a); F b = { 2 }; consume(b); b = F { 3 }; print_int(b.id); return 0; }",
+        );
+        assert_eq!(out, "11drop12drop23drop3");
+        assert_eq!(
+            output(
+                "struct F { int id; } void drop(inout F f) { print_string(\"drop\"); print_int(f.id); } void read(F f) { print_int(f.id); } int main() { read(F { 7 }); return 0; }"
+            ),
+            "7drop7"
+        );
+    }
+
+    #[test]
+    fn drop_order_locals_fields_params_and_returns() {
+        let out = output(
+            "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } int main() { A a = { 1 }; A b = { 2 }; return 0; }",
+        );
+        assert_eq!(out, "dropA2dropA1");
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } int main() { A a = { 1 }; { A b = { 2 }; } A c = { 3 }; return 0; }"
+            ),
+            "dropA2dropA3dropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } struct B { int id; } void drop(inout B b) { print_string(\"dropB\"); print_int(b.id); } struct Pair { A first; B second; } int main() { Pair p = { A { 1 }, B { 2 } }; return 0; }"
+            ),
+            "dropB2dropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } struct B { int id; } void drop(inout B b) { print_string(\"dropB\"); print_int(b.id); } struct Pair { A first; B second; } void drop(inout Pair p) { print_string(\"dropPair\"); } int main() { Pair p = { A { 1 }, B { 2 } }; return 0; }"
+            ),
+            "dropPairdropB2dropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } void f(take A a) { A local = { 9 }; } int main() { f(A { 1 }); return 0; }"
+            ),
+            "dropA9dropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } struct B { int id; } void drop(inout B b) { print_string(\"dropB\"); print_int(b.id); } void g(take A first, take B second) {} int main() { g(A { 1 }, B { 2 }); return 0; }"
+            ),
+            "dropB2dropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } void read(A a) {} void mod(inout A a) {} int main() { A a = { 1 }; read(a); mod(a); return 0; }"
+            ),
+            "dropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } void early(bool c) { A a = { 1 }; if (c) { A b = { 2 }; return; } A d = { 3 }; } int main() { early(true); early(false); return 0; }"
+            ),
+            "dropA2dropA1dropA3dropA1"
+        );
+    }
+
+    #[test]
+    fn overwrite_return_and_moved_fields_drop_once() {
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } int main() { A a = { 1 }; a = A { 2 }; print_int(a.id); return 0; }"
+            ),
+            "dropA12dropA2"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } A next() { print_string(\"next\"); return A { 3 }; } int main() { A a = { 1 }; a = next(); print_int(a.id); return 0; }"
+            ),
+            "nextdropA13dropA3"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } A make() { A f = { 1 }; return f; } int main() { A a = make(); print_int(a.id); return 0; }"
+            ),
+            "1dropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } A make() { A other = { 2 }; A f = { 1 }; return f; } int main() { A a = make(); print_int(a.id); return 0; }"
+            ),
+            "dropA21dropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } void consume(take A a) {} int main() { A a = { 1 }; consume(a); a = A { 2 }; return 0; }"
+            ),
+            "dropA1dropA2"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } struct Box { A f; int tag; } void consume(take A a) {} int main() { Box b = { A { 1 }, 2 }; consume(b.f); return 0; }"
+            ),
+            "dropA1"
+        );
+    }
+
+    #[test]
+    fn dot_call_conventions_and_chains() {
+        assert_eq!(
+            output(
+                "struct P { int x; } void inc(inout P p) { p.x = p.x + 1; } int get(P p) { return p.x; } P make(int x) { return { x }; } int main() { P p = { 1 }; p.inc(); p.inc(); print_int(p.get()); print_int(make(4).get()); return 0; }"
+            ),
+            "34"
+        );
+        assert_eq!(
+            output(
+                "struct P { int x; } int get(P p) { return p.x; } void inc(inout P p) { p.x = p.x + 1; } struct I { P p; } int main() { I i = { { 1 } }; i.p.inc(); print_int(i.p.get()); return 0; }"
+            ),
+            "2"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } void consume(take A a) { print_int(a.id); } int main() { A a = { 1 }; a.consume(); return 0; }"
+            ),
+            "1dropA1"
+        );
+    }
+
+    #[test]
+    fn take_patterns_partial_moves_and_drop_order() {
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } enum E { Pair(A f, int tag), Empty } int main() { E e = Pair(A { 1 }, 7); switch e { case Pair(take f, tag): print_int(tag); print_int(f.id); case Empty: println(); } print_string(\"after\"); return 0; }"
+            ),
+            "71dropA1after"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } enum E { Pair(A f, int tag), Empty } int main() { E e = Pair(A { 1 }, 7); switch e { case Pair(take f, tag): A local = A { 9 }; print_int(tag); case Empty: println(); } print_string(\"after\"); return 0; }"
+            ),
+            "7dropA9dropA1after"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } enum E { Pair(A first, A second), Empty } int main() { E e = Pair(A { 1 }, A { 2 }); switch e { case Pair(take f, g): print_int(f.id); print_int(g.id); case Empty: return 0; } print_string(\"after\"); return 0; }"
+            ),
+            "12dropA1afterdropA2"
+        );
+        assert_eq!(
+            output(
+                "enum E { Some(int v), None } int main() { E e = Some(1); switch e { case Some(take v): print_int(v); case None: return 0; } return 0; }"
+            ),
+            "1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } enum E { Hold(A f), Other(A g) } int main() { E e = Other(A { 2 }); if e is Hold(take f) { print_int(f.id); } return 0; }"
+            ),
+            "dropA2"
         );
     }
 }
