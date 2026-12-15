@@ -47,6 +47,14 @@ pub fn program() -> Program {
     parser::parse(&tokens).expect("prelude parsing failed")
 }
 
+pub fn merge(user: Program) -> Program {
+    let mut prelude = program();
+    prelude.types.extend(user.types);
+    prelude.functions.extend(user.functions);
+    prelude.interfaces.extend(user.interfaces);
+    prelude
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
