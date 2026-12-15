@@ -74,10 +74,7 @@ impl Checker {
         let mut scopes: Vec<HashMap<String, VarInfo>> = vec![HashMap::new()];
         for p in &f.params {
             if p.ty == Type::Void {
-                self.push_error(
-                    p.span,
-                    "type 'void' is only allowed as a return type",
-                );
+                self.push_error(p.span, "type 'void' is only allowed as a return type");
             }
             let scope = scopes.last_mut().unwrap();
             if scope.contains_key(&p.name) {
@@ -94,10 +91,7 @@ impl Checker {
         }
         self.check_block_body(&f.body, &mut scopes, f);
         if f.ret != Type::Void && !block_returns(&f.body) {
-            self.push_error(
-                f.span,
-                format!("missing return in function '{}'", f.name),
-            );
+            self.push_error(f.span, format!("missing return in function '{}'", f.name));
         }
     }
 
@@ -148,11 +142,7 @@ impl Checker {
                     if t != *ty {
                         self.push_error(
                             *span,
-                            format!(
-                                "cannot initialize {} with {}",
-                                type_name(*ty),
-                                type_name(t)
-                            ),
+                            format!("cannot initialize {} with {}", type_name(*ty), type_name(t)),
                         );
                     }
                 }

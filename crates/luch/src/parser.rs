@@ -467,7 +467,9 @@ mod tests {
         let program = parse_src(src).unwrap();
         let stmt = &program.functions[0].body.stmts[0];
         match stmt {
-            Stmt::Return { value: Some(expr), .. } => expr.clone(),
+            Stmt::Return {
+                value: Some(expr), ..
+            } => expr.clone(),
             other => panic!("expected return with value, got {:?}", other),
         }
     }
@@ -492,16 +494,36 @@ mod tests {
     fn binary_precedence_is_c_like() {
         let expr = ret_expr("int f() { return 1 + 2 * 3 == 7 && true; }");
         match expr {
-            Expr::Binary { op: BinaryOp::And, left, right, .. } => {
+            Expr::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+                ..
+            } => {
                 assert_eq!(*right, Expr::Bool(true));
                 match *left {
-                    Expr::Binary { op: BinaryOp::Eq, left, right, .. } => {
+                    Expr::Binary {
+                        op: BinaryOp::Eq,
+                        left,
+                        right,
+                        ..
+                    } => {
                         assert_eq!(*right, Expr::Int(7));
                         match *left {
-                            Expr::Binary { op: BinaryOp::Add, left, right, .. } => {
+                            Expr::Binary {
+                                op: BinaryOp::Add,
+                                left,
+                                right,
+                                ..
+                            } => {
                                 assert_eq!(*left, Expr::Int(1));
                                 match *right {
-                                    Expr::Binary { op: BinaryOp::Mul, left, right, .. } => {
+                                    Expr::Binary {
+                                        op: BinaryOp::Mul,
+                                        left,
+                                        right,
+                                        ..
+                                    } => {
                                         assert_eq!(*left, Expr::Int(2));
                                         assert_eq!(*right, Expr::Int(3));
                                     }
@@ -520,9 +542,10 @@ mod tests {
 
     #[test]
     fn parses_if_else_if_else_chain() {
-        let program =
-            parse_src("int f() { if (true) { return 1; } else if (false) { return 2; } else { return 3; } }")
-                .unwrap();
+        let program = parse_src(
+            "int f() { if (true) { return 1; } else if (false) { return 2; } else { return 3; } }",
+        )
+        .unwrap();
         match &program.functions[0].body.stmts[0] {
             Stmt::If(outer) => match &outer.else_branch {
                 Some(ElseBranch::ElseIf(inner)) => {
@@ -536,12 +559,18 @@ mod tests {
 
     #[test]
     fn parses_let_assign_while_return() {
-        let program = parse_src(
-            "int f() { const int x = 1; x = 2; while (x < 3) { x = x + 1; } return x; }",
-        )
-        .unwrap();
+        let program =
+            parse_src("int f() { const int x = 1; x = 2; while (x < 3) { x = x + 1; } return x; }")
+                .unwrap();
         let stmts = &program.functions[0].body.stmts;
-        assert!(matches!(stmts[0], Stmt::Let { is_const: true, ty: Type::Int, .. }));
+        assert!(matches!(
+            stmts[0],
+            Stmt::Let {
+                is_const: true,
+                ty: Type::Int,
+                ..
+            }
+        ));
         assert!(matches!(stmts[1], Stmt::Assign { .. }));
         assert!(matches!(stmts[2], Stmt::While { .. }));
         assert!(matches!(stmts[3], Stmt::Return { value: Some(_), .. }));
@@ -550,7 +579,11 @@ mod tests {
     #[test]
     fn reports_syntax_errors_with_spans() {
         let err = parse_src("int f() { return 1 }").unwrap_err();
-        assert!(err.message.contains("expected ';'"), "message was {}", err.message);
+        assert!(
+            err.message.contains("expected ';'"),
+            "message was {}",
+            err.message
+        );
 
         let src = "int f() { return 1;";
         let err = parse_src(src).unwrap_err();
@@ -558,10 +591,18 @@ mod tests {
 
         let src = "int f() { if true { return 1; } }";
         let err = parse_src(src).unwrap_err();
-        assert!(err.message.contains("expected '('"), "message was {}", err.message);
+        assert!(
+            err.message.contains("expected '('"),
+            "message was {}",
+            err.message
+        );
         assert_eq!(err.span.start, src.find("true").unwrap());
 
         let err = parse_src("int x = 1;").unwrap_err();
-        assert!(err.message.contains("expected function definition"), "message was {}", err.message);
+        assert!(
+            err.message.contains("expected function definition"),
+            "message was {}",
+            err.message
+        );
     }
 }

@@ -1,0 +1,1 @@
+void greet(string name) { print_string("hello, "); print_string(name); println(); } int main() { greet("luch"); return 0; }

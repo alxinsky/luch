@@ -27,9 +27,6 @@ mod tests {
     #[test]
     fn render_formats_path_line_col_and_message() {
         let d = Diagnostic::new(Span::new(7, 8), "boom");
-        assert_eq!(
-            d.render("t.luch", "ab\nαβ!"),
-            "t.luch:2:3: error: boom"
-        );
+        assert_eq!(d.render("t.luch", "ab\nαβ!"), "t.luch:2:3: error: boom");
     }
 }

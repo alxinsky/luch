@@ -29,12 +29,7 @@ enum Flow {
 pub fn run(program: &Program) -> Result<RunResult, Diagnostic> {
     let main_fn = match program.functions.iter().find(|f| f.name == "main") {
         Some(f) => f,
-        None => {
-            return Err(Diagnostic::new(
-                Span::new(0, 0),
-                "missing main function",
-            ))
-        }
+        None => return Err(Diagnostic::new(Span::new(0, 0), "missing main function")),
     };
     if !main_fn.params.is_empty() {
         return Err(Diagnostic::new(
@@ -43,10 +38,7 @@ pub fn run(program: &Program) -> Result<RunResult, Diagnostic> {
         ));
     }
     if main_fn.ret != Type::Int {
-        return Err(Diagnostic::new(
-            Span::new(0, 0),
-            "main must return int",
-        ));
+        return Err(Diagnostic::new(Span::new(0, 0), "main must return int"));
     }
 
     let functions: HashMap<&str, &Function> = program
@@ -62,12 +54,7 @@ pub fn run(program: &Program) -> Result<RunResult, Diagnostic> {
     let value = interp.call_function(main_fn, Vec::new())?;
     let exit_code = match value {
         Value::Int(n) => n as i32,
-        _ => {
-            return Err(runtime_error(
-                Span::new(0, 0),
-                "main did not return int",
-            ))
-        }
+        _ => return Err(runtime_error(Span::new(0, 0), "main did not return int")),
     };
     Ok(RunResult {
         output: interp.output,
@@ -516,7 +503,8 @@ mod tests {
     #[test]
     fn unbounded_recursion_reports_stack_overflow() {
         assert_eq!(
-            run_src("int loop(int n) { return loop(n + 1); } int main() { return loop(0); }").unwrap_err(),
+            run_src("int loop(int n) { return loop(n + 1); } int main() { return loop(0); }")
+                .unwrap_err(),
             "runtime error: stack overflow"
         );
     }
@@ -528,6 +516,9 @@ mod tests {
             run_src("int main(int x) { return x; }").unwrap_err(),
             "main must take no parameters"
         );
-        assert_eq!(run_src("void main() {}").unwrap_err(), "main must return int");
+        assert_eq!(
+            run_src("void main() {}").unwrap_err(),
+            "main must return int"
+        );
     }
 }

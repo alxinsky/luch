@@ -1,14 +1,33 @@
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
 
 fn luch() -> Command {
     Command::new(env!("CARGO_BIN_EXE_luch"))
+}
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn output_of(args: &[&str]) -> Output {
+    luch().args(args).output().unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 #[test]
 fn no_args_prints_usage_and_exits_2() {
     let out = luch().output().unwrap();
     assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = stderr(&out);
     assert!(stderr.contains("usage: luch <check|run> <file>"));
 }
 
@@ -19,6 +38,78 @@ fn missing_file_errors() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = stderr(&out);
     assert!(stderr.starts_with("luch: cannot read /definitely/missing.luch:"));
+}
+
+#[test]
+fn runs_hello_world() {
+    let path = fixture("hello.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "hello, luch\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn runs_fibonacci() {
+    let path = fixture("fib.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "55");
+}
+
+#[test]
+fn propagates_main_exit_code() {
+    let path = fixture("exit7.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn check_succeeds_silently_on_valid_file() {
+    let path = fixture("hello.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn check_reports_syntax_error() {
+    let path = fixture("syntax_error.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let expected_prefix = format!("{}:1:", path.display());
+    assert!(err.starts_with(&expected_prefix), "stderr was {err:?}");
+    assert!(err.contains("error: expected ';'"), "stderr was {err:?}");
+}
+
+#[test]
+fn check_and_run_report_type_error() {
+    let path = fixture("type_error.luch");
+    for cmd in ["check", "run"] {
+        let out = output_of(&[cmd, path.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(stdout(&out), "");
+        assert!(stderr(&out).contains("error: if condition must be bool, found int"));
+    }
+}
+
+#[test]
+fn run_reports_runtime_error() {
+    let path = fixture("div_zero.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("error: runtime error: division by zero"));
+}
+
+#[test]
+fn run_missing_file_errors() {
+    let out = output_of(&["run", "/definitely/missing.luch"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).starts_with("luch: cannot read"));
 }

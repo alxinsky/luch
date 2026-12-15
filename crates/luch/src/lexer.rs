@@ -161,10 +161,7 @@ impl<'a> Lexer<'a> {
                         self.bump();
                         self.push(TokenKind::AndAnd, start);
                     } else {
-                        return Err(Diagnostic::new(
-                            Span::new(start, self.pos),
-                            "expected '&&'",
-                        ));
+                        return Err(Diagnostic::new(Span::new(start, self.pos), "expected '&&'"));
                     }
                 }
                 '|' => {
@@ -173,10 +170,7 @@ impl<'a> Lexer<'a> {
                         self.bump();
                         self.push(TokenKind::OrOr, start);
                     } else {
-                        return Err(Diagnostic::new(
-                            Span::new(start, self.pos),
-                            "expected '||'",
-                        ));
+                        return Err(Diagnostic::new(Span::new(start, self.pos), "expected '||'"));
                     }
                 }
                 '"' => self.lex_string()?,
@@ -401,9 +395,12 @@ impl<'a> Lexer<'a> {
                                     "invalid escape sequence",
                                 ));
                             }
-                            let code = u32::from_str_radix(&self.source[digits_start..digits_start + digit_count], 16)
-                                .ok()
-                                .and_then(char::from_u32);
+                            let code = u32::from_str_radix(
+                                &self.source[digits_start..digits_start + digit_count],
+                                16,
+                            )
+                            .ok()
+                            .and_then(char::from_u32);
                             match code {
                                 Some(c) => out.push(c),
                                 None => {
@@ -483,7 +480,12 @@ mod tests {
         );
         assert_eq!(
             kinds("1 /// doc\n + 2"),
-            vec![TokenKind::Int(1), TokenKind::Plus, TokenKind::Int(2), TokenKind::Eof]
+            vec![
+                TokenKind::Int(1),
+                TokenKind::Plus,
+                TokenKind::Int(2),
+                TokenKind::Eof
+            ]
         );
     }
 
@@ -502,9 +504,18 @@ mod tests {
     #[test]
     fn reports_lexical_errors() {
         assert_eq!(lex("1 @ 2").unwrap_err().span, Span::new(2, 3));
-        assert_eq!(lex("\"oops").unwrap_err().message, "unterminated string literal");
-        assert_eq!(lex("/* a /* b */").unwrap_err().message, "unterminated block comment");
-        assert_eq!(lex("9223372036854775808").unwrap_err().message, "integer literal out of range");
+        assert_eq!(
+            lex("\"oops").unwrap_err().message,
+            "unterminated string literal"
+        );
+        assert_eq!(
+            lex("/* a /* b */").unwrap_err().message,
+            "unterminated block comment"
+        );
+        assert_eq!(
+            lex("9223372036854775808").unwrap_err().message,
+            "integer literal out of range"
+        );
         assert!(lex("1_").is_err());
         assert!(lex("0x_1").is_err());
         assert!(lex("1 & 2").is_err());
