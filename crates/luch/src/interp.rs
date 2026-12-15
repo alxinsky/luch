@@ -109,7 +109,6 @@ struct Frame {
 
 #[derive(Clone)]
 struct WitnessTable {
-    interface: String,
     methods: HashMap<String, WitnessTarget>,
 }
 
@@ -514,10 +513,7 @@ impl<'a> Interpreter<'a> {
                 },
             );
         }
-        Some(WitnessTable {
-            interface: interface.to_string(),
-            methods,
-        })
+        Some(WitnessTable { methods })
     }
 
     fn lookup_witness_method(&self, ty: &Type, method: &str) -> Option<WitnessTarget> {

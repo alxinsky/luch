@@ -1,0 +1,17 @@
+struct Point {
+    int x;
+}
+
+T max<T: Ordered + Copyable>(T a, T b) {
+    if (a < b) {
+        return b;
+    }
+    return a;
+}
+
+int main() {
+    Point p = { 1 };
+    Point q = { 2 };
+    Point m = max(p, q);
+    return m.x;
+}

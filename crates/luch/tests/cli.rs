@@ -238,3 +238,63 @@ fn check_reports_m2_utf8_crlf_error() {
     let expected = format!("{}:17:12: error: use of moved value 'f'", path.display());
     assert!(err.contains(&expected), "stderr was {err:?}");
 }
+
+#[test]
+fn runs_m3_generics_fixture() {
+    let path = fixture("generics.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "7\n21\n33\ntruetrue\ndrop5\n4\ndrop4\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn runs_m3_prelude_fixture() {
+    let path = fixture("prelude.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "3\nnone\n5\nbad\n3\n7\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn check_reports_m3_generic_error() {
+    let path = fixture("generic_error.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let expected = format!(
+        "{}:5:5: error: cannot infer type parameter 'T' in call to 'f'",
+        path.display()
+    );
+    assert!(err.contains(&expected), "stderr was {err:?}");
+}
+
+#[test]
+fn check_reports_m3_constraint_error() {
+    let path = fixture("constraint_error.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let expected = format!(
+        "{}:15:15: error: type 'Point' does not satisfy interface 'Ordered': no matching function 'less'",
+        path.display()
+    );
+    assert!(err.contains(&expected), "stderr was {err:?}");
+}
+
+#[test]
+fn check_reports_m3_utf8_crlf_error() {
+    let path = fixture("m3_utf8_error.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let expected = format!(
+        "{}:8:14: error: cannot apply '<' to Point and Point",
+        path.display()
+    );
+    assert!(err.contains(&expected), "stderr was {err:?}");
+}

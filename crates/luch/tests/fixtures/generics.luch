@@ -1,0 +1,71 @@
+struct Point {
+    int x;
+    int y;
+}
+
+bool equal(Point a, Point b) {
+    return a.x == b.x && a.y == b.y;
+}
+
+bool less(Point a, Point b) {
+    if (a.x != b.x) {
+        return a.x < b.x;
+    }
+    return a.y < b.y;
+}
+
+Point add(Point a, Point b) {
+    return Point { a.x + b.x, a.y + b.y };
+}
+
+struct Box<T> {
+    T value;
+}
+
+struct Resource {
+    int id;
+}
+
+void drop(inout Resource r) {
+    print_string("drop");
+    print_int(r.id);
+    println();
+}
+
+T max<T: Ordered + Copyable>(T a, T b) {
+    if (a < b) {
+        return b;
+    }
+    return a;
+}
+
+T take_first<T>(take T a, take T b) {
+    return a;
+}
+
+T combine<T: Add + Copyable>(T a, T b) {
+    return a + b;
+}
+
+int main() {
+    print_int(max(3, 7));
+    println();
+    Point p = { 1, 2 };
+    Point q = { 2, 1 };
+    Point hi = max(p, q);
+    print_int(hi.x);
+    print_int(hi.y);
+    println();
+    Point sum = combine(p, q);
+    print_int(sum.x);
+    print_int(sum.y);
+    println();
+    print_bool(p < q);
+    print_bool(p == p);
+    println();
+    Box<Resource> b = Box { value = Resource { 4 } };
+    Box<Resource> owned = take_first(b, Box { value = Resource { 5 } });
+    print_int(owned.value.id);
+    println();
+    return 0;
+}

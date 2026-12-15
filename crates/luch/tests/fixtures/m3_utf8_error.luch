@@ -1,0 +1,10 @@
+// αβγ
+struct Point {
+    int x;
+}
+
+int main() {
+    Point p = { 1 };
+    bool b = p < p;
+    return 0;
+}

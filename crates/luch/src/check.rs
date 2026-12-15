@@ -107,7 +107,6 @@ struct EnumInfo {
 
 #[derive(Clone)]
 struct InterfaceInfo {
-    name_span: Span,
     methods: Vec<InterfaceMethod>,
 }
 
@@ -193,7 +192,6 @@ impl Checker {
             self.interfaces.insert(
                 decl.name.clone(),
                 InterfaceInfo {
-                    name_span: decl.name_span,
                     methods: decl.methods.clone(),
                 },
             );
@@ -3467,54 +3465,6 @@ impl Checker {
         }
         Some(sig.ret.clone())
     }
-
-    fn check_variant_args(
-        &mut self,
-        variant: &VariantDecl,
-        variant_name: &str,
-        enum_name: &str,
-        args: &[Expr],
-        call_span: Span,
-        scopes: &mut Vec<HashMap<String, VarInfo>>,
-        state: &mut MoveState,
-    ) -> Option<Type> {
-        let expected_count = variant.fields.len();
-        if args.len() != expected_count {
-            self.push_error(
-                call_span,
-                format!(
-                    "variant '{}' expects {} argument{}, got {}",
-                    variant_name,
-                    expected_count,
-                    plural_arguments(expected_count),
-                    args.len()
-                ),
-            );
-            for arg in args {
-                let _ = self.check_expr(arg, None, scopes, state);
-            }
-        } else {
-            for (i, arg) in args.iter().enumerate() {
-                let field = &variant.fields[i];
-                let actual = self.consume_owned(arg, Some(&field.ty), scopes, state);
-                if let Some(actual) = actual {
-                    if self.is_known_type(&field.ty) && actual != field.ty {
-                        self.push_error(
-                            expr_span(arg),
-                            format!(
-                                "argument {} of variant '{}' expects {}, found {}",
-                                i + 1,
-                                variant_name,
-                                field.ty,
-                                actual
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-        Some(Type::Named(enum_name.to_string()))
-    }
 }
 
 fn resolve_infer_with(ty: &Type, subst: &HashMap<u32, Type>) -> Type {
@@ -3616,14 +3566,6 @@ fn make_type(name: &str, args: Vec<Type>) -> Type {
             name: name.to_string(),
             args,
         }
-    }
-}
-
-fn type_ref_parts(ty: &Type) -> Option<(&str, Vec<Type>)> {
-    match ty {
-        Type::Named(name) => Some((name.as_str(), Vec::new())),
-        Type::Generic { name, args } => Some((name.as_str(), args.clone())),
-        _ => None,
     }
 }
 

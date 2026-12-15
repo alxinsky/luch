@@ -2,7 +2,7 @@
 
 Luch is a compact, compiled, statically typed, memory-safe programming language: C-like syntax and feel, Rust-like safety and performance, Lua's small-core philosophy, and Go-like fast builds.
 
-**Status: Milestone 2 — ownership, parameters, and deterministic destruction.** The design is complete (see [docs/design.md](docs/design.md)); the implementation so far is a small Rust `luch` binary that lexes, parses, type-checks and tree-walk interprets the Milestone 0/1 subsets plus `inout`/`take` parameters, moves and use-after-move checking, automatic `drop` destructors, dot-call/UFCS methods, and `take` pattern bindings.
+**Status: Milestone 3 — generics, structural interfaces, and operator overloading.** The design is complete (see [docs/design.md](docs/design.md)); the implementation so far is a small Rust `luch` binary that lexes, parses, type-checks and tree-walk interprets the Milestone 0/1/2 subsets plus generic structs/enums/functions with inference, structural interfaces and constraints, `Copyable`, overloaded operators, and a built-in prelude with `Option<T>`, `Result<T, E>`, `Equatable`, `Ordered`, and arithmetic interfaces.
 
 ## Build and test
 
@@ -18,9 +18,20 @@ cargo run -- check path/to/file.luch   # parse + type-check only
 cargo run -- run path/to/file.luch     # check, then run int main()
 cargo run -- run crates/luch/tests/fixtures/hello.luch
 cargo run -- run crates/luch/tests/fixtures/ownership.luch
+cargo run -- run crates/luch/tests/fixtures/generics.luch
+cargo run -- run crates/luch/tests/fixtures/prelude.luch
 ```
 
 `luch run` writes the program's output to stdout and exits with `main`'s return value. Diagnostics are printed as `path:line:col: error: message` and exit 1; usage errors exit 2.
+
+## Milestone 3 additions
+
+- Generics: `<T>` parameter lists on structs, enums, and functions, with multiple parameters and `T: Interface + Copyable` constraints; `Box<int>`, `Pair<A, B>`, nested `Box<Box<int>>`; arity/duplicate/unknown-name checks and generic infinite-size cycle rejection.
+- Inference: call-site argument and expected-result inference (`max(3, 7)`), generic struct/enum construction from expected type or fields/payloads, omitted-argument local declarations (`Box b = { value = 1 };`), qualified prelude variants (`Option.Some(3)`, `Option.None`, `Result.Ok(1)`), and clear underdetermined-inference diagnostics. Explicit call type arguments (`max<int>(...)`) are not supported in M3.
+- Interfaces and constraints: top-level `interface Name { Ret method(Self ...); }`, structural satisfaction by visible top-level functions after substituting `Self`, plain and dot-call interface methods inside checked-once generic bodies, generic witness functions, prelude `Equatable`, `Ordered`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, and the compiler-recognized `Copyable` marker. Static generics only; no dynamic dispatch, trait objects, or `dyn`.
+- Operators: primitive operators keep M0/M1 behavior; user types overload `== !=` via `equal`, `< <= > >=` via `less` (with negation/reversal derivations), and `+ - * / %` via `add`/`sub`/`mul`/`div`/`rem`; constrained generic bodies use operators through witness tables.
+- Prelude: embedded prelude declarations always in scope, including generic `enum Option<T> { Some(T value), None }` and `enum Result<T, E> { Ok(T value), Error(E error) }` implemented through the normal generic-enum mechanism (constructors, expected-type inference, patterns, exhaustiveness, copyability/moves/drops, `take` bindings). Prelude names cannot be shadowed.
+- Ownership through type parameters: moving, `take`, and returning owned `T` need no `Copyable`; copying `T` or `Box<T>` requires `Copyable`; generic values copy/move/drop through their concrete runtime type, preserving M2 drop order and partial-move behavior. Generic custom `drop` declarations are not supported in M3; non-generic structs/enums still get custom `drop`.
 
 ## Milestone 2 subset
 
@@ -41,9 +52,9 @@ cargo run -- run crates/luch/tests/fixtures/ownership.luch
 - Functions, `if`/`else if`/`else`, `while`, nested blocks, `return`, `const`, comments, literals, arithmetic/comparisons/logical operators, and parentheses as in M0.
 - Temporary bootstrap builtins (no imports yet): `print_int(int)`, `print_string(string)`, `print_bool(bool)`, `println()`.
 
-Equality and ordering remain primitive-only (`int`, `bool`, `string`). Multi-line, CRLF, and UTF-8 diagnostics keep exact `path:line:col` positions.
+Multi-line, CRLF, and UTF-8 diagnostics keep exact `path:line:col` positions.
 
-Not yet implemented: generics/interfaces/operator overloading, `Option`/`Result`, closures, borrowed views/slices, `for ... in`/iterators, `try`/`catch`/`fail`, modules/packages/`import`/`export`/`std.io`, comptime, floats/`char`/numeric conversions, FFI/`unsafe`, threads/concurrency, package tooling, and the Cranelift native backend.
+Not yet implemented: `try`/`catch`/`fail` and error propagation, closures/function values, borrowed views/slices, containers/COW/`Shared`/`Weak`, `for ... in`/iterators, modules/packages/`import`/`export`/`std.io`, comptime, const/higher-kinded/associated generics or generic methods, dynamic dispatch/trait objects, floats/`char`/numeric conversions, `Printable`/formatting redesign, FFI/`unsafe`, threads/concurrency, package tooling, and the Cranelift native backend.
 
 ## Documents
 
@@ -51,3 +62,4 @@ Not yet implemented: generics/interfaces/operator overloading, `Option`/`Result`
 - [Milestone 0 implementation plan](docs/superpowers/plans/2026-12-15-luch-m0-walking-skeleton.md)
 - [Milestone 1 implementation plan](docs/superpowers/plans/2026-12-15-luch-m1-composite-types.md)
 - [Milestone 2 implementation plan](docs/superpowers/plans/2026-12-15-luch-m2-ownership.md)
+- [Milestone 3 implementation plan](docs/superpowers/plans/2026-12-15-luch-m3-generics-interfaces.md)

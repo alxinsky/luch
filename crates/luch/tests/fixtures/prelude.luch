@@ -1,0 +1,47 @@
+int main() {
+    Option<int> some = Some(3);
+    Option<int> none = None;
+    Option<int> qualified = Option.Some(4);
+    Option<int> qualified_none = Option.None;
+    switch some {
+    case Some(v):
+        print_int(v);
+        println();
+    case None:
+        println();
+    }
+    if none is None {
+        print_string("none");
+        println();
+    }
+    Result<int, string> ok = Ok(5);
+    Result<int, string> err = Error("bad");
+    switch ok {
+    case Ok(v):
+        print_int(v);
+        println();
+    case Error(e):
+        println();
+    }
+    switch err {
+    case Ok(v):
+        print_int(v);
+    case Error(msg):
+        print_string(msg);
+        println();
+    }
+    Option<int> copy = some;
+    switch copy {
+    case Some(v):
+        print_int(v);
+        println();
+    case None:
+        println();
+    }
+    Option<int> took = Some(7);
+    if took is Some(take v) {
+        print_int(v);
+        println();
+    }
+    return 0;
+}
