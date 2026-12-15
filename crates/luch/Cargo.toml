@@ -1,0 +1,12 @@
+[package]
+name = "luch"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "luch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "luch"
+path = "src/main.rs"

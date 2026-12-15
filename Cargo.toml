@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/luch"]
+resolver = "2"
