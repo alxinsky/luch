@@ -1614,6 +1614,10 @@ impl Checker {
                                     format!("function '{}' returns void, found {}", f.name, t),
                                 );
                             }
+                        } else if let Some((t, e)) = result_parts(&f.ret) {
+                            self.check_bare_result_return(
+                                expr, *span, &f.ret, &t, &e, scopes, state,
+                            );
                         } else {
                             let expected = f.ret.clone();
                             if let Some(t) =
@@ -2445,6 +2449,150 @@ impl Checker {
             .zip(args.iter())
             .find(|(_, arg)| self.has_infer(&self.resolve_infer(arg)))
             .map(|(p, _)| p.name.clone())
+    }
+
+    fn probe_return_candidate(
+        &mut self,
+        expr: &Expr,
+        expected: &Type,
+        scopes: &[HashMap<String, VarInfo>],
+        state: &MoveState,
+    ) -> Option<Type> {
+        let mut probe = self.clone();
+        let mut probe_scopes = scopes.to_vec();
+        let mut probe_state = state.clone();
+        let baseline = probe.errors.len();
+        let typed = probe.check_expr(expr, Some(expected), &mut probe_scopes, &mut probe_state);
+        if probe.errors.len() != baseline {
+            return None;
+        }
+        let actual = typed.map(|t| probe.resolve_infer(&t))?;
+        let expected_resolved = probe.resolve_infer(expected);
+        if actual == expected_resolved {
+            Some(actual)
+        } else {
+            None
+        }
+    }
+
+    fn fallback_return_expected(
+        &self,
+        expr: &Expr,
+        success_ty: &Type,
+        error_ty: &Type,
+        result_ty: &Type,
+    ) -> Option<Type> {
+        if is_result_constructor_expr(expr) {
+            return Some(result_ty.clone());
+        }
+        if let Some(name) = expr_variant_head(expr) {
+            for candidate in [success_ty, error_ty, result_ty] {
+                if let Some((_, _, info)) = self.enum_parts(candidate) {
+                    if info.variants.iter().any(|v| v.name == name) {
+                        return Some(candidate.clone());
+                    }
+                }
+            }
+        }
+        if let Expr::StructLiteral {
+            type_name: None, ..
+        } = expr
+        {
+            for candidate in [success_ty, error_ty, result_ty] {
+                if self.struct_parts(candidate).is_some() {
+                    return Some(candidate.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn check_bare_result_return(
+        &mut self,
+        expr: &Expr,
+        span: Span,
+        ret: &Type,
+        success_ty: &Type,
+        error_ty: &Type,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) {
+        let key = span_key(span);
+        let result_ty = self.resolve_infer(ret);
+        let success_ty = self.resolve_infer(success_ty);
+        let error_ty = self.resolve_infer(error_ty);
+        if is_result_constructor_expr(expr) {
+            let baseline = self.errors.len();
+            let actual = self.consume_owned(expr, Some(&result_ty), scopes, state);
+            if self.errors.len() == baseline {
+                if let Some(actual) = actual {
+                    if actual != result_ty {
+                        let fname = self
+                            .fn_ctx
+                            .as_ref()
+                            .map(|c| c.name.clone())
+                            .unwrap_or_default();
+                        self.push_error(
+                            span,
+                            format!(
+                                "function '{}' returns {}, found {}",
+                                fname, result_ty, actual
+                            ),
+                        );
+                    }
+                }
+            }
+            self.info.return_modes.insert(key, ReturnMode::Plain);
+            return;
+        }
+        if self
+            .probe_return_candidate(expr, &result_ty, scopes, state)
+            .is_some()
+        {
+            let _ = self.consume_owned(expr, Some(&result_ty), scopes, state);
+            self.info.return_modes.insert(key, ReturnMode::Plain);
+            return;
+        }
+        let success_match = self.probe_return_candidate(expr, &success_ty, scopes, state);
+        let error_match = self.probe_return_candidate(expr, &error_ty, scopes, state);
+        if success_match.is_some() && error_match.is_some() {
+            let _ = self.consume_owned(expr, Some(&success_ty), scopes, state);
+            self.push_error(
+                span,
+                format!(
+                    "ambiguous return value: expression could be success type '{}' or error type '{}'; use 'Ok(...)' or 'Error(...)'",
+                    success_ty, error_ty
+                ),
+            );
+            self.info.return_modes.insert(key, ReturnMode::Plain);
+        } else if success_match.is_some() {
+            let _ = self.consume_owned(expr, Some(&success_ty), scopes, state);
+            self.info
+                .return_modes
+                .insert(key, ReturnMode::ResultSuccess);
+        } else if error_match.is_some() {
+            let _ = self.consume_owned(expr, Some(&error_ty), scopes, state);
+            self.info.return_modes.insert(key, ReturnMode::ResultError);
+        } else {
+            let baseline = self.errors.len();
+            let expected = self.fallback_return_expected(expr, &success_ty, &error_ty, &result_ty);
+            let actual = match &expected {
+                Some(expected) => self.consume_owned(expr, Some(expected), scopes, state),
+                None => self.check_expr(expr, None, scopes, state),
+            };
+            if self.errors.len() == baseline {
+                if let Some(actual) = actual {
+                    self.push_error(
+                        span,
+                        format!(
+                            "return expression must have success type '{}' or error type '{}', found '{}'",
+                            success_ty, error_ty, actual
+                        ),
+                    );
+                }
+            }
+            self.info.return_modes.insert(key, ReturnMode::Plain);
+        }
     }
 
     fn check_try_expr(
@@ -4131,6 +4279,27 @@ fn unify_types_with(template: &Type, actual: &Type, subst: &mut HashMap<u32, Typ
     }
 }
 
+fn is_result_constructor_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { name, .. } | Expr::Ident(name, _) => name == "Ok" || name == "Error",
+        Expr::QualifiedCall {
+            type_name, variant, ..
+        } => type_name == "Result" && (variant == "Ok" || variant == "Error"),
+        Expr::Field { object, field, .. } => {
+            matches!(object.as_ref(), Expr::Ident(name, _) if name == "Result")
+                && (field == "Ok" || field == "Error")
+        }
+        _ => false,
+    }
+}
+
+fn expr_variant_head(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Call { name, .. } | Expr::Ident(name, _) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 fn result_parts(ty: &Type) -> Option<(Type, Type)> {
     match ty {
         Type::Generic { name, args } if name == "Result" && args.len() == 2 => {
@@ -5756,6 +5925,136 @@ mod tests {
             "int f(Result<int, string> r) { try r catch e { print_string(e); }; return 0; }",
         );
         assert!(!info.try_infos.values().next().unwrap().used);
+    }
+
+    fn return_modes(src: &str) -> Vec<ReturnMode> {
+        let info = check_info(src);
+        let mut entries: Vec<_> = info.return_modes.into_iter().collect();
+        entries.sort_by_key(|(k, _)| *k);
+        entries.into_iter().map(|(_, m)| m).collect()
+    }
+
+    #[test]
+    fn checks_m4_bare_return_result_sugar() {
+        ok("Result<int, string> f() { return 7; }");
+        assert_eq!(
+            return_modes("Result<int, string> f() { return 7; }"),
+            vec![ReturnMode::ResultSuccess]
+        );
+        ok("Result<int, string> f() { return \"oops\"; }");
+        assert_eq!(
+            return_modes("Result<int, string> f() { return \"oops\"; }"),
+            vec![ReturnMode::ResultError]
+        );
+        ok("Result<int, string> f() { return Ok(7); }");
+        assert_eq!(
+            return_modes("Result<int, string> f() { return Ok(7); }"),
+            vec![ReturnMode::Plain]
+        );
+        ok("Result<int, string> f() { return Result.Ok(7); }");
+        ok("Result<int, string> f() { return Error(\"e\"); }");
+        ok("Result<int, string> f() { return Result.Error(\"e\"); }");
+        ok("Result<int, string> parse() { return Error(\"e\"); } Result<int, string> f() { return parse(); }");
+        assert_eq!(
+            return_modes("Result<int, string> parse() { return Error(\"e\"); } Result<int, string> f() { return parse(); }"),
+            vec![ReturnMode::Plain, ReturnMode::Plain]
+        );
+        let info = check_info("Result<int, string> f(Result<int, string> r) { return r; }");
+        assert_eq!(info.return_modes.values().next(), Some(&ReturnMode::Plain));
+    }
+
+    #[test]
+    fn checks_m4_bare_return_ambiguity_and_explicit_constructors() {
+        assert_eq!(
+            errs("Result<int, int> f(int x) { return x; }"),
+            vec!["ambiguous return value: expression could be success type 'int' or error type 'int'; use 'Ok(...)' or 'Error(...)'"]
+        );
+        ok("Result<int, int> f(int x) { return Ok(x); }");
+        ok("Result<int, int> f(int x) { return Error(x); }");
+        assert_eq!(
+            errs("struct P { int x; } Result<P, P> f(P p) { return p; }"),
+            vec!["ambiguous return value: expression could be success type 'P' or error type 'P'; use 'Ok(...)' or 'Error(...)'"]
+        );
+        ok("struct P { int x; } Result<P, P> f(P p) { return Ok(p); }");
+        assert_eq!(
+            errs("Result<T, T> f<T>(take T x) { return x; }"),
+            vec!["ambiguous return value: expression could be success type 'T' or error type 'T'; use 'Ok(...)' or 'Error(...)'"]
+        );
+        ok("Result<T, T> f<T>(take T x) { return Ok(x); }");
+        ok("Result<T, E> f<T, E>(take T x, take E e) { return x; }");
+        assert_eq!(
+            return_modes("Result<T, E> f<T, E>(take T x, take E e) { return x; }"),
+            vec![ReturnMode::ResultSuccess]
+        );
+        ok("Result<T, E> g<T, E>(take T x, take E e) { return e; }");
+        assert_eq!(
+            return_modes("Result<T, E> g<T, E>(take T x, take E e) { return e; }"),
+            vec![ReturnMode::ResultError]
+        );
+    }
+
+    #[test]
+    fn checks_m4_bare_return_nested_result_and_wrong_types() {
+        ok("Result<Result<int, string>, string> f(Result<int, string> inner) { return inner; }");
+        assert_eq!(
+            return_modes("Result<Result<int, string>, string> f(Result<int, string> inner) { return inner; }"),
+            vec![ReturnMode::ResultSuccess]
+        );
+        ok("Result<Result<int, string>, string> f() { return Ok(Ok(1)); }");
+        assert_eq!(
+            errs("Result<Result<int, string>, string> f() { return Ok(1); }"),
+            vec!["argument 1 of variant 'Ok' expects Result<int, string>, found int"]
+        );
+        assert_eq!(
+            errs("Result<Result<int, string>, Result<int, string>> f(Result<int, string> r) { return r; }"),
+            vec!["ambiguous return value: expression could be success type 'Result<int, string>' or error type 'Result<int, string>'; use 'Ok(...)' or 'Error(...)'"]
+        );
+        ok("Result<Result<int, string>, Result<int, string>> f(Result<int, string> r) { return Ok(r); }");
+        ok("Result<Result<int, string>, Result<int, string>> f(Result<int, string> r) { return Error(r); }");
+        assert_eq!(
+            errs("Result<int, string> f(bool b) { return b; }"),
+            vec!["return expression must have success type 'int' or error type 'string', found 'bool'"]
+        );
+        assert_eq!(
+            errs("Result<int, string> f() { return; }"),
+            vec!["missing value in return of function 'f'"]
+        );
+        assert_eq!(
+            errs("int f() { return true; }"),
+            vec!["function 'f' returns int, found bool"]
+        );
+        assert_eq!(
+            errs("struct F { int id; } void drop(inout F f) {} Result<F, string> f(F x) { return x; }"),
+            vec!["cannot move out of read-only parameter 'x'"]
+        );
+        ok("struct F { int id; } void drop(inout F f) {} Result<F, string> f(take F x) { return x; }");
+        ok("Result<int, string> f(Result<int, string> r) { int n = try r catch e { return 3; }; return n; }");
+        assert_eq!(
+            return_modes("Result<int, string> f(Result<int, string> r) { int n = try r catch e { return 3; }; return n; }"),
+            vec![ReturnMode::ResultSuccess]
+        );
+    }
+
+    #[test]
+    fn checks_m4_bare_return_diagnostics_report_exact_spans() {
+        let src = "// αβγ\r\nResult<int, string> f() {\r\n    return true;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                3,
+                5,
+                "return expression must have success type 'int' or error type 'string', found 'bool'".to_string()
+            )]
+        );
+        let src = "// αβγ\r\nResult<int, int> f(int x) {\r\n    return x;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                3,
+                5,
+                "ambiguous return value: expression could be success type 'int' or error type 'int'; use 'Ok(...)' or 'Error(...)'".to_string()
+            )]
+        );
     }
 
     #[test]
