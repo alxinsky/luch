@@ -1900,10 +1900,11 @@ impl<'a> Interpreter<'a> {
             }
         }
         let map = self.subst_map_for(&decl.type_params, &type_args);
-        let mut payload = Vec::with_capacity(args.len());
+        let mut payload_places = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             let ty = subst_type_runtime(&variant.fields[i].ty, &map);
-            payload.push(Some(self.eval_owned_for_template(arg, &ty, scopes)?));
+            let value = self.eval_owned_for_template(arg, &ty, scopes)?;
+            payload_places.push(self.alloc_temp(value));
         }
         let resolved_args: Vec<Type> = type_args.iter().map(|t| self.resolve_infer(t)).collect();
         if !decl.type_params.is_empty()
@@ -1911,6 +1912,11 @@ impl<'a> Interpreter<'a> {
             && !template_from_expected
         {
             return Err(trap_runtime(span, "cannot infer type arguments"));
+        }
+        let mut payload = Vec::with_capacity(payload_places.len());
+        for place in payload_places {
+            let value = self.take_at(&place).ok_or_else(|| trap_internal(span))?;
+            payload.push(Some(value));
         }
         Ok(Value::Enum {
             type_name: enum_name.to_string(),
@@ -2361,7 +2367,7 @@ impl<'a> Interpreter<'a> {
             }
         }
         let map = self.subst_map_for(&decl.type_params, &type_args);
-        let mut provided: HashMap<String, Value> = HashMap::new();
+        let mut provided: HashMap<String, PlaceRef> = HashMap::new();
         match fields {
             StructLiteralFields::Positional(values) => {
                 for (i, value_expr) in values.iter().enumerate() {
@@ -2369,7 +2375,8 @@ impl<'a> Interpreter<'a> {
                     let ty = subst_type_runtime(&field.ty, &map);
                     let name = field.name.clone();
                     let value = self.eval_owned_for_template(value_expr, &ty, scopes)?;
-                    provided.insert(name, value);
+                    let place = self.alloc_temp(value);
+                    provided.insert(name, place);
                 }
             }
             StructLiteralFields::Named(named) => {
@@ -2382,7 +2389,8 @@ impl<'a> Interpreter<'a> {
                     let ty = subst_type_runtime(&field.ty, &map);
                     let name = field.name.clone();
                     let value = self.eval_owned_for_template(&named_field.value, &ty, scopes)?;
-                    provided.insert(name, value);
+                    let place = self.alloc_temp(value);
+                    provided.insert(name, place);
                 }
             }
         }
@@ -2390,7 +2398,7 @@ impl<'a> Interpreter<'a> {
         for field in &decl.fields {
             let ty = subst_type_runtime(&field.ty, &map);
             let value = match provided.remove(&field.name) {
-                Some(value) => value,
+                Some(place) => self.take_at(&place).ok_or_else(|| trap_internal(span))?,
                 None => match &field.default {
                     Some(default_expr) => {
                         let const_value =
@@ -2592,6 +2600,7 @@ impl<'a> Interpreter<'a> {
         }
         let temp_checkpoint = self.temps.len();
         let mut call_args = Vec::with_capacity(args.len());
+        let mut owned_temps: Vec<(usize, PlaceRef)> = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let param_ty = self.resolve_infer(&inst_params[i].0);
             let convention = inst_params[i].1;
@@ -2642,30 +2651,33 @@ impl<'a> Interpreter<'a> {
                     call_args.push(CallArg::BorrowMut(place));
                 }
                 ParamConvention::Take => {
-                    if let Some(place) = self.ensure_place(arg, place_expected, scopes)? {
-                        if self.has_infer(&param_ty) {
-                            let actual_ty = {
-                                let value = self
-                                    .get_at(&place)
-                                    .ok_or_else(|| internal_error(expr_span(arg)))?;
-                                Self::runtime_type_of_value(value)
-                                    .ok_or_else(|| internal_error(expr_span(arg)))?
-                            };
-                            let _ = self.unify_types(&param_ty, &actual_ty);
-                        }
-                        let value = self
-                            .take_at(&place)
-                            .ok_or_else(|| internal_error(expr_span(arg)))?;
-                        call_args.push(CallArg::Owned(value));
-                    } else {
-                        let value = self.eval_expr(arg, place_expected, scopes)?;
-                        if self.has_infer(&param_ty) {
-                            if let Some(actual_ty) = Self::runtime_type_of_value(&value) {
+                    let value =
+                        if let Some(place) = self.ensure_place(arg, place_expected, scopes)? {
+                            if self.has_infer(&param_ty) {
+                                let actual_ty = {
+                                    let value = self
+                                        .get_at(&place)
+                                        .ok_or_else(|| internal_error(expr_span(arg)))?;
+                                    Self::runtime_type_of_value(value)
+                                        .ok_or_else(|| internal_error(expr_span(arg)))?
+                                };
                                 let _ = self.unify_types(&param_ty, &actual_ty);
                             }
-                        }
-                        call_args.push(CallArg::Owned(value));
-                    }
+                            self.take_at(&place)
+                                .ok_or_else(|| internal_error(expr_span(arg)))?
+                        } else {
+                            let value = self.eval_expr(arg, place_expected, scopes)?;
+                            if self.has_infer(&param_ty) {
+                                if let Some(actual_ty) = Self::runtime_type_of_value(&value) {
+                                    let _ = self.unify_types(&param_ty, &actual_ty);
+                                }
+                            }
+                            value
+                        };
+                    let place = self.alloc_temp(value);
+                    let index = call_args.len();
+                    call_args.push(CallArg::Owned(Value::Unit));
+                    owned_temps.push((index, place));
                 }
             }
         }
@@ -2686,12 +2698,6 @@ impl<'a> Interpreter<'a> {
             .zip(resolved_args.into_iter())
             .map(|(p, t)| (p.name.clone(), t))
             .collect();
-        for arg in call_args.iter_mut() {
-            if let CallArg::Owned(value) = arg {
-                let old = std::mem::replace(value, Value::Unit);
-                *value = self.resolve_value_infer(old);
-            }
-        }
         for idx in temp_checkpoint..self.temps.len() {
             let id = self.temps[idx];
             let old = self.slots.get_mut(id).and_then(|s| s.take());
@@ -2699,6 +2705,10 @@ impl<'a> Interpreter<'a> {
                 let new = self.resolve_value_infer(old);
                 self.slots[id] = Some(new);
             }
+        }
+        for (index, place) in owned_temps {
+            let value = self.take_at(&place).ok_or_else(|| trap_internal(span))?;
+            call_args[index] = CallArg::Owned(value);
         }
         self.call_function_with_type_args(func, call_args, span, env)
     }
@@ -2733,6 +2743,7 @@ impl<'a> Interpreter<'a> {
             })
             .collect();
         let mut out = Vec::with_capacity(args.len());
+        let mut owned_temps: Vec<(usize, PlaceRef)> = Vec::new();
         for ((param, arg), param_ty) in func.params.iter().zip(args.iter()).zip(param_types.iter())
         {
             match param.convention {
@@ -2752,17 +2763,23 @@ impl<'a> Interpreter<'a> {
                     out.push(CallArg::BorrowMut(place));
                 }
                 ParamConvention::Take => {
-                    if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
-                        let value = self
-                            .take_at(&place)
-                            .ok_or_else(|| internal_error(expr_span(arg)))?;
-                        out.push(CallArg::Owned(value));
-                    } else {
-                        let value = self.eval_expr(arg, Some(param_ty), scopes)?;
-                        out.push(CallArg::Owned(value));
-                    }
+                    let value =
+                        if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
+                            self.take_at(&place)
+                                .ok_or_else(|| internal_error(expr_span(arg)))?
+                        } else {
+                            self.eval_expr(arg, Some(param_ty), scopes)?
+                        };
+                    let place = self.alloc_temp(value);
+                    let index = out.len();
+                    out.push(CallArg::Owned(Value::Unit));
+                    owned_temps.push((index, place));
                 }
             }
+        }
+        for (index, place) in owned_temps {
+            let value = self.take_at(&place).ok_or_else(|| trap_internal(span))?;
+            out[index] = CallArg::Owned(value);
         }
         Ok(out)
     }
@@ -2788,6 +2805,7 @@ impl<'a> Interpreter<'a> {
             })
             .collect();
         let mut out = Vec::with_capacity(func.params.len());
+        let mut owned_temps: Vec<(usize, PlaceRef)> = Vec::new();
         let first_param = &func.params[0];
         match first_param.convention {
             ParamConvention::ReadOnly => out.push(CallArg::BorrowRead(first_place)),
@@ -2795,8 +2813,10 @@ impl<'a> Interpreter<'a> {
             ParamConvention::Take => {
                 let value = self
                     .take_at(&first_place)
-                    .ok_or_else(|| internal_error(span))?;
-                out.push(CallArg::Owned(value));
+                    .ok_or_else(|| trap_internal(span))?;
+                let place = self.alloc_temp(value);
+                out.push(CallArg::Owned(Value::Unit));
+                owned_temps.push((0, place));
             }
         }
         for ((param, arg), param_ty) in func
@@ -2819,21 +2839,27 @@ impl<'a> Interpreter<'a> {
                 ParamConvention::Inout => {
                     let place = self
                         .ensure_place(arg, Some(param_ty), scopes)?
-                        .ok_or_else(|| internal_error(expr_span(arg)))?;
+                        .ok_or_else(|| trap_internal(expr_span(arg)))?;
                     out.push(CallArg::BorrowMut(place));
                 }
                 ParamConvention::Take => {
-                    if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
-                        let value = self
-                            .take_at(&place)
-                            .ok_or_else(|| internal_error(expr_span(arg)))?;
-                        out.push(CallArg::Owned(value));
-                    } else {
-                        let value = self.eval_expr(arg, Some(param_ty), scopes)?;
-                        out.push(CallArg::Owned(value));
-                    }
+                    let value =
+                        if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
+                            self.take_at(&place)
+                                .ok_or_else(|| internal_error(expr_span(arg)))?
+                        } else {
+                            self.eval_expr(arg, Some(param_ty), scopes)?
+                        };
+                    let place = self.alloc_temp(value);
+                    let index = out.len();
+                    out.push(CallArg::Owned(Value::Unit));
+                    owned_temps.push((index, place));
                 }
             }
+        }
+        for (index, place) in owned_temps {
+            let value = self.take_at(&place).ok_or_else(|| trap_internal(span))?;
+            out[index] = CallArg::Owned(value);
         }
         Ok(out)
     }
@@ -3755,6 +3781,42 @@ mod tests {
         assert_eq!(run_src(src).unwrap_err(), "runtime error: division by zero");
         let src = "Result<int, string> overflow() { int x = 9223372036854775807; return x + 1; } int main() { int n = try overflow() catch e { print_string(\"caught\"); return 1; }; return n; }";
         assert_eq!(run_src(src).unwrap_err(), "runtime error: integer overflow");
+    }
+
+    #[test]
+    fn interprets_m4_drops_owned_values_before_try_failure_in_expressions() {
+        let base = "struct F { int id; } void drop(inout F f) { print_string(\"d\"); print_int(f.id); } Result<int, string> bad_i() { fail \"no\"; } ";
+        let tail = " int main() { int n = try caller() catch e { print_string(\"caught\"); return 0; }; return n; }";
+
+        let src = format!(
+            "{}void consume2(take F f, int x) {{ print_int(x); }} Result<int, string> caller() {{ F x = F {{ 1 }}; consume2(x, try bad_i()); return 0; }}{}",
+            base, tail
+        );
+        assert_eq!(output(&src), "d1caught");
+
+        let src = format!(
+            "{}void consume_generic<T>(take T a, int x) {{ print_int(x); }} Result<int, string> caller() {{ F x = F {{ 4 }}; consume_generic(x, try bad_i()); return 0; }}{}",
+            base, tail
+        );
+        assert_eq!(output(&src), "d4caught");
+
+        let src = format!(
+            "{}void consume_method(take F self, int x) {{ print_int(x); }} Result<int, string> caller() {{ F x = F {{ 5 }}; x.consume_method(try bad_i()); return 0; }}{}",
+            base, tail
+        );
+        assert_eq!(output(&src), "d5caught");
+
+        let src = format!(
+            "{}struct S {{ F a; int b; }} Result<int, string> caller() {{ F x = F {{ 2 }}; S s = S {{ a = x, b = try bad_i() }}; return s.b; }}{}",
+            base, tail
+        );
+        assert_eq!(output(&src), "d2caught");
+
+        let src = format!(
+            "{}enum Pair {{ P(F f, int n) }} Result<int, string> caller() {{ F x = F {{ 3 }}; Pair p = P(x, try bad_i()); return 0; }}{}",
+            base, tail
+        );
+        assert_eq!(output(&src), "d3caught");
     }
 
     #[test]
