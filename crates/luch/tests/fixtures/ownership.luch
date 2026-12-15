@@ -1,0 +1,54 @@
+struct File {
+    int id;
+}
+
+void drop(inout File f) {
+    print_string("drop");
+    print_int(f.id);
+    println();
+}
+
+struct Counter {
+    int n;
+}
+
+void bump(inout Counter c) {
+    c.n = c.n + 1;
+}
+
+int value(Counter c) {
+    return c.n;
+}
+
+void consume(take File f) {
+    print_string("consume");
+    print_int(f.id);
+    println();
+}
+
+enum Slot {
+    Filled(File f, int tag),
+    Empty
+}
+
+int main() {
+    Counter c = { 0 };
+    c.bump();
+    c.bump();
+    print_int(c.value());
+    println();
+    File a = { 1 };
+    consume(a);
+    a = File { 2 };
+    File b = { 3 };
+    Slot s = Slot.Filled(File { 4 }, 9);
+    switch s {
+    case Filled(take f, tag):
+        print_int(tag);
+        print_int(f.id);
+        println();
+    case Empty:
+        println();
+    }
+    return 0;
+}

@@ -176,3 +176,65 @@ fn check_reports_utf8_fixture_diagnostic() {
     );
     assert!(err.contains(&expected), "stderr was {err:?}");
 }
+
+#[test]
+fn runs_ownership_fixture() {
+    let path = fixture("ownership.luch");
+    let out = output_of(&["run", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        stdout(&out),
+        "2\nconsume1\ndrop1\n94\ndrop4\ndrop3\ndrop2\n"
+    );
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn check_reports_moved_error() {
+    let path = fixture("moved_error.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let expected = format!("{}:16:12: error: use of moved value 'f'", path.display());
+    assert!(err.contains(&expected), "stderr was {err:?}");
+}
+
+#[test]
+fn check_reports_alias_error() {
+    let path = fixture("alias_error.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let expected = format!(
+        "{}:11:12: error: conflicting arguments for place 'x' in call to 'add'",
+        path.display()
+    );
+    assert!(err.contains(&expected), "stderr was {err:?}");
+}
+
+#[test]
+fn check_reports_bad_drop() {
+    let path = fixture("bad_drop.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let expected = format!(
+        "{}:5:11: error: drop parameter must be inout",
+        path.display()
+    );
+    assert!(err.contains(&expected), "stderr was {err:?}");
+}
+
+#[test]
+fn check_reports_m2_utf8_crlf_error() {
+    let path = fixture("m2_utf8_error.luch");
+    let out = output_of(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    let expected = format!("{}:17:12: error: use of moved value 'f'", path.display());
+    assert!(err.contains(&expected), "stderr was {err:?}");
+}

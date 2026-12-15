@@ -1,0 +1,13 @@
+struct File {
+    int id;
+}
+
+void drop(File f) {
+    print_int(f.id);
+}
+
+int main() {
+    File f = { 1 };
+    print_int(f.id);
+    return 0;
+}

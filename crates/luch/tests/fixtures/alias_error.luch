@@ -1,0 +1,13 @@
+void bump(inout int x) {
+    x = x + 1;
+}
+
+void add(inout int a, inout int b) {
+    a = a + b;
+}
+
+int main() {
+    int x = 1;
+    add(x, x);
+    return 0;
+}

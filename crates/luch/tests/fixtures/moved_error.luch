@@ -1,0 +1,17 @@
+struct File {
+    int id;
+}
+
+void drop(inout File f) {
+    print_int(f.id);
+}
+
+void consume(take File f) {
+    print_int(f.id);
+}
+
+int main() {
+    File f = { 1 };
+    consume(f);
+    return f.id;
+}
