@@ -528,16 +528,44 @@ impl<'a> Interpreter<'a> {
         None
     }
 
-    fn witness_target_for_expr(
-        &self,
+    fn frame_has_witness_method(&self, method: &str) -> bool {
+        let Some(frame) = self.frames.last() else {
+            return false;
+        };
+        frame
+            .witnesses
+            .values()
+            .any(|table| table.methods.contains_key(method))
+    }
+
+    fn prepare_first_arg_for_witness(
+        &mut self,
         expr: &Expr,
         method: &str,
-        scopes: &[Scope],
-    ) -> Option<WitnessTarget> {
-        let place = self.place_of_expr(expr, None, scopes)?;
-        let value = self.get_at(&place)?;
-        let ty = Self::runtime_type_of_value(value)?;
-        self.lookup_witness_method(&ty, method)
+        scopes: &mut Vec<Scope>,
+    ) -> Result<(Option<PlaceRef>, Option<WitnessTarget>, bool), Diagnostic> {
+        if let Some(place) = self.place_of_expr(expr, None, scopes) {
+            if let Some(value) = self.get_at(&place) {
+                if let Some(ty) = Self::runtime_type_of_value(value) {
+                    let target = self.lookup_witness_method(&ty, method);
+                    return Ok((Some(place), target, false));
+                }
+            }
+            return Ok((None, None, false));
+        }
+        if !self.frame_has_witness_method(method) {
+            return Ok((None, None, false));
+        }
+        let value = self.eval_expr(expr, None, scopes)?;
+        let temp = self.alloc_temp(value);
+        let ty = {
+            let value = self
+                .get_at(&temp)
+                .ok_or_else(|| internal_error(expr_span(expr)))?;
+            Self::runtime_type_of_value(value).ok_or_else(|| internal_error(expr_span(expr)))?
+        };
+        let target = self.lookup_witness_method(&ty, method);
+        Ok((Some(temp), target, true))
     }
 
     fn eval_builtin_witness(
@@ -588,20 +616,23 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn invoke_witness_target(
+    fn invoke_witness_target_first_place(
         &mut self,
         target: &WitnessTarget,
-        args: &[&Expr],
+        first_place: PlaceRef,
+        rest_args: &[&Expr],
         span: Span,
         scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
         match target {
             WitnessTarget::Builtin(op) => {
-                if args.len() != 2 {
+                if rest_args.len() != 1 {
                     return Err(internal_error(span));
                 }
-                let left = self.eval_expr(args[0], None, scopes)?;
-                let right = self.eval_expr(args[1], None, scopes)?;
+                let left = self
+                    .get_cloned_at(&first_place)
+                    .ok_or_else(|| internal_error(span))?;
+                let right = self.eval_expr(rest_args[0], None, scopes)?;
                 self.eval_builtin_witness(*op, left, right, span)
             }
             WitnessTarget::Function { name, type_args } => {
@@ -609,8 +640,14 @@ impl<'a> Interpreter<'a> {
                     .functions
                     .get(name.as_str())
                     .ok_or_else(|| internal_error(span))?;
-                let call_args =
-                    self.prepare_call_args_with_types(func, type_args, args, span, scopes)?;
+                let call_args = self.prepare_call_args_with_first_place(
+                    func,
+                    type_args,
+                    first_place,
+                    rest_args,
+                    span,
+                    scopes,
+                )?;
                 self.call_function_with_type_args(func, call_args, span, type_args.clone())
             }
         }
@@ -2194,10 +2231,53 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        let mut preevaluated_first: Option<PlaceRef> = None;
         if let Some(first) = args.first() {
-            if let Some(target) = self.witness_target_for_expr(first, name, scopes) {
-                let arg_refs: Vec<&Expr> = args.iter().collect();
-                return self.invoke_witness_target(&target, &arg_refs, span, scopes);
+            let (place, target, preevaluated) =
+                self.prepare_first_arg_for_witness(first, name, scopes)?;
+            if let Some(target) = target {
+                let rest: Vec<&Expr> = args[1..].iter().collect();
+                return self.invoke_witness_target_first_place(
+                    &target,
+                    place.unwrap(),
+                    &rest,
+                    span,
+                    scopes,
+                );
+            }
+            if preevaluated {
+                preevaluated_first = place;
+            }
+        }
+        if let Some(first_place) = preevaluated_first {
+            if let Some(func) = self.functions.get(name).copied() {
+                if func.type_params.is_empty() {
+                    let rest: Vec<&Expr> = args[1..].iter().collect();
+                    let call_args = self.prepare_call_args_with_first_place(
+                        func,
+                        &HashMap::new(),
+                        first_place,
+                        &rest,
+                        span,
+                        scopes,
+                    )?;
+                    return self.call_function(func, call_args, span);
+                }
+            } else if let Some(sig) = builtins::lookup(name) {
+                let rest: Vec<&Expr> = args[1..].iter().collect();
+                let first_value = self
+                    .get_cloned_at(&first_place)
+                    .ok_or_else(|| internal_error(span))?;
+                let mut values = vec![first_value];
+                for (i, arg) in rest.iter().enumerate() {
+                    values.push(self.eval_expr(arg, sig.params.get(i + 1), scopes)?);
+                }
+                return self.call_builtin(sig.builtin, values, span);
+            } else {
+                return Err(runtime_error(
+                    span,
+                    &format!("undefined function '{}'", name),
+                ));
             }
         }
         if let Some(func) = self.functions.get(name).copied() {
@@ -2233,11 +2313,17 @@ impl<'a> Interpreter<'a> {
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
-        if let Some(target) = self.witness_target_for_expr(receiver, method, scopes) {
-            let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
-            arg_refs.push(receiver);
-            arg_refs.extend(args.iter());
-            return self.invoke_witness_target(&target, &arg_refs, span, scopes);
+        let (first_place, target, preevaluated) =
+            self.prepare_first_arg_for_witness(receiver, method, scopes)?;
+        if let Some(target) = target {
+            let rest: Vec<&Expr> = args.iter().collect();
+            return self.invoke_witness_target_first_place(
+                &target,
+                first_place.unwrap(),
+                &rest,
+                span,
+                scopes,
+            );
         }
         let Some(func) = self.functions.get(method).copied() else {
             return Err(runtime_error(
@@ -2245,6 +2331,24 @@ impl<'a> Interpreter<'a> {
                 &format!("undefined function '{}'", method),
             ));
         };
+        if preevaluated {
+            if !func.type_params.is_empty() {
+                let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+                arg_refs.push(receiver);
+                arg_refs.extend(args.iter());
+                return self.eval_generic_function_call(func, &arg_refs, span, expected, scopes);
+            }
+            let rest: Vec<&Expr> = args.iter().collect();
+            let call_args = self.prepare_call_args_with_first_place(
+                func,
+                &HashMap::new(),
+                first_place.unwrap(),
+                &rest,
+                span,
+                scopes,
+            )?;
+            return self.call_function(func, call_args, span);
+        }
         let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
         arg_refs.push(receiver);
         arg_refs.extend(args.iter());
@@ -2426,6 +2530,77 @@ impl<'a> Interpreter<'a> {
             .collect();
         let mut out = Vec::with_capacity(args.len());
         for ((param, arg), param_ty) in func.params.iter().zip(args.iter()).zip(param_types.iter())
+        {
+            match param.convention {
+                ParamConvention::ReadOnly => {
+                    if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
+                        out.push(CallArg::BorrowRead(place));
+                    } else {
+                        let value = self.eval_expr(arg, Some(param_ty), scopes)?;
+                        let place = self.alloc_temp(value);
+                        out.push(CallArg::BorrowRead(place));
+                    }
+                }
+                ParamConvention::Inout => {
+                    let place = self
+                        .ensure_place(arg, Some(param_ty), scopes)?
+                        .ok_or_else(|| internal_error(expr_span(arg)))?;
+                    out.push(CallArg::BorrowMut(place));
+                }
+                ParamConvention::Take => {
+                    if let Some(place) = self.ensure_place(arg, Some(param_ty), scopes)? {
+                        let value = self
+                            .take_at(&place)
+                            .ok_or_else(|| internal_error(expr_span(arg)))?;
+                        out.push(CallArg::Owned(value));
+                    } else {
+                        let value = self.eval_expr(arg, Some(param_ty), scopes)?;
+                        out.push(CallArg::Owned(value));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn prepare_call_args_with_first_place(
+        &mut self,
+        func: &Function,
+        type_args: &HashMap<String, Type>,
+        first_place: PlaceRef,
+        rest_args: &[&Expr],
+        span: Span,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<Vec<CallArg>, Diagnostic> {
+        if func.params.len() != rest_args.len() + 1 {
+            return Err(runtime_error(span, "wrong number of arguments"));
+        }
+        let param_types: Vec<Type> = func
+            .params
+            .iter()
+            .map(|p| {
+                let resolved = subst_type_runtime(&p.ty, type_args);
+                self.resolve_type(&resolved)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(func.params.len());
+        let first_param = &func.params[0];
+        match first_param.convention {
+            ParamConvention::ReadOnly => out.push(CallArg::BorrowRead(first_place)),
+            ParamConvention::Inout => out.push(CallArg::BorrowMut(first_place)),
+            ParamConvention::Take => {
+                let value = self
+                    .take_at(&first_place)
+                    .ok_or_else(|| internal_error(span))?;
+                out.push(CallArg::Owned(value));
+            }
+        }
+        for ((param, arg), param_ty) in func
+            .params
+            .iter()
+            .skip(1)
+            .zip(rest_args.iter())
+            .zip(param_types.iter().skip(1))
         {
             match param.convention {
                 ParamConvention::ReadOnly => {
@@ -3282,6 +3457,17 @@ mod tests {
         let src = "T div2<T: Div + Copyable>(T a, T b) { return a / b; } int main() { print_int(div2(5, 0)); return 0; }";
         let err = run_src(src).unwrap_err();
         assert_eq!(err, "runtime error: division by zero");
+    }
+
+    #[test]
+    fn interprets_m3_constrained_calls_on_temporary_receivers() {
+        let src = "T pass<T: Ordered>(take T x) { return x; } bool check<T: Ordered>(take T a, take T b) { return pass(a).less(b); } bool check2<T: Ordered>(take T a, take T b) { return less(pass(a), b); } int main() { print_bool(check(1, 2)); print_bool(check(3, 2)); print_bool(check2(1, 2)); return 0; }";
+        let result = run_src(src).unwrap();
+        assert_eq!(result.output, "truefalsetrue");
+
+        let src = "struct Point { int x; } bool less(Point a, Point b) { return a.x < b.x; } T pass<T: Ordered>(take T x) { return x; } bool check<T: Ordered>(take T a, take T b) { return less(pass(a), b); } int main() { Point p = { 1 }; Point q = { 2 }; print_bool(check(p, q)); return 0; }";
+        let result = run_src(src).unwrap();
+        assert_eq!(result.output, "true");
     }
 
     #[test]

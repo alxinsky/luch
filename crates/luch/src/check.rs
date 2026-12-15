@@ -662,15 +662,92 @@ impl Checker {
         }
     }
 
+    fn layout_relevant_params(&self) -> HashMap<String, HashSet<String>> {
+        let mut relevant: HashMap<String, HashSet<String>> = HashMap::new();
+        for name in &self.type_order {
+            relevant.insert(name.clone(), HashSet::new());
+        }
+        loop {
+            let mut changed = false;
+            for name in self.type_order.clone() {
+                let params: HashSet<String> = if let Some(s) = self.structs.get(&name) {
+                    s.type_params.iter().map(|p| p.name.clone()).collect()
+                } else if let Some(e) = self.enums.get(&name) {
+                    e.type_params.iter().map(|p| p.name.clone()).collect()
+                } else {
+                    continue;
+                };
+                if params.is_empty() {
+                    continue;
+                }
+                let mut used = HashSet::new();
+                if let Some(s) = self.structs.get(&name) {
+                    for field in &s.fields {
+                        self.collect_param_usage(&field.ty, &params, &relevant, &mut used);
+                    }
+                } else if let Some(e) = self.enums.get(&name) {
+                    for variant in &e.variants {
+                        for field in &variant.fields {
+                            self.collect_param_usage(&field.ty, &params, &relevant, &mut used);
+                        }
+                    }
+                }
+                let set = relevant.get_mut(&name).unwrap();
+                for p in used {
+                    if set.insert(p) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        relevant
+    }
+
+    fn collect_param_usage(
+        &self,
+        ty: &Type,
+        current_params: &HashSet<String>,
+        relevant: &HashMap<String, HashSet<String>>,
+        out: &mut HashSet<String>,
+    ) {
+        match ty {
+            Type::Named(name) => {
+                if current_params.contains(name) {
+                    out.insert(name.clone());
+                }
+            }
+            Type::Generic { name, args } => {
+                let target_params = self
+                    .structs
+                    .get(name)
+                    .map(|s| s.type_params.clone())
+                    .or_else(|| self.enums.get(name).map(|e| e.type_params.clone()));
+                if let Some(target_params) = target_params {
+                    let target_relevant = relevant.get(name);
+                    for (p, arg) in target_params.iter().zip(args.iter()) {
+                        if target_relevant.is_some_and(|set| set.contains(&p.name)) {
+                            self.collect_param_usage(arg, current_params, relevant, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn direct_deps(&self, name: &str) -> Vec<String> {
         let mut deps = Vec::new();
         let mut skip = HashSet::new();
+        let relevant = self.layout_relevant_params();
         if let Some(s) = self.structs.get(name) {
             for p in &s.type_params {
                 skip.insert(p.name.clone());
             }
             for field in &s.fields {
-                self.collect_type_deps(&field.ty, &skip, &mut deps);
+                self.collect_type_deps(&field.ty, &skip, &relevant, &mut deps);
             }
         } else if let Some(e) = self.enums.get(name) {
             for p in &e.type_params {
@@ -678,14 +755,20 @@ impl Checker {
             }
             for variant in &e.variants {
                 for field in &variant.fields {
-                    self.collect_type_deps(&field.ty, &skip, &mut deps);
+                    self.collect_type_deps(&field.ty, &skip, &relevant, &mut deps);
                 }
             }
         }
         deps
     }
 
-    fn collect_type_deps(&self, ty: &Type, skip: &HashSet<String>, deps: &mut Vec<String>) {
+    fn collect_type_deps(
+        &self,
+        ty: &Type,
+        skip: &HashSet<String>,
+        relevant: &HashMap<String, HashSet<String>>,
+        deps: &mut Vec<String>,
+    ) {
         match ty {
             Type::Named(target) => {
                 if !skip.contains(target) && self.type_exists(target) {
@@ -696,8 +779,18 @@ impl Checker {
                 if !skip.contains(name) && self.type_exists(name) {
                     deps.push(name.clone());
                 }
-                for arg in args {
-                    self.collect_type_deps(arg, skip, deps);
+                let target_params = self
+                    .structs
+                    .get(name)
+                    .map(|s| s.type_params.clone())
+                    .or_else(|| self.enums.get(name).map(|e| e.type_params.clone()));
+                if let Some(target_params) = target_params {
+                    let target_relevant = relevant.get(name);
+                    for (p, arg) in target_params.iter().zip(args.iter()) {
+                        if target_relevant.is_some_and(|set| set.contains(&p.name)) {
+                            self.collect_type_deps(arg, skip, relevant, deps);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -996,6 +1089,17 @@ impl Checker {
         }
     }
 
+    fn validate_nested_type_bounds(&mut self, ty: &Type, span: Span) {
+        if let Type::Generic { name, args } = ty {
+            if !args.iter().any(|a| self.has_infer(a)) {
+                for arg in args {
+                    self.validate_nested_type_bounds(arg, span);
+                }
+                self.validate_type_arg_bounds(name, args, span);
+            }
+        }
+    }
+
     fn validate_type_arg_bounds(&mut self, decl_name: &str, args: &[Type], span: Span) {
         let params = self
             .structs
@@ -1228,7 +1332,8 @@ impl Checker {
                         let actual = self.consume_owned_template(init, &template, scopes, state);
                         let resolved_args: Vec<Type> =
                             args.iter().map(|a| self.resolve_infer(a)).collect();
-                        if resolved_args.iter().any(|a| self.has_infer(a)) {
+                        let unresolved = resolved_args.iter().any(|a| self.has_infer(a));
+                        if unresolved {
                             if let Some(param) = self.unresolved_param_name(params, &resolved_args)
                             {
                                 self.push_error(
@@ -1241,6 +1346,9 @@ impl Checker {
                             }
                         }
                         inferred_type = make_type(name, resolved_args);
+                        if !unresolved {
+                            self.validate_nested_type_bounds(&inferred_type, *ty_span);
+                        }
                         actual
                     } else {
                         self.consume_owned(init, Some(ty), scopes, state)
@@ -2625,27 +2733,66 @@ impl Checker {
                         }
                     }
                 }
-                if let Some(first_arg) = args.first() {
+                let mut prechecked_first: Option<Type> = None;
+                let first_arg_ty = if let Some(first_arg) = args.first() {
                     if let Some((_, first_info)) = self.place_of_expr(first_arg, None, scopes) {
-                        if let Some(sig) = self.constrained_method_sig(&first_info.ty, name, *span)
-                        {
-                            let arg_refs: Vec<&Expr> = args.iter().collect();
-                            return self.check_user_call(
-                                name, &sig, &arg_refs, *span, expected, scopes, state,
-                            );
-                        }
+                        Some(first_info.ty)
+                    } else if !self.type_env.params.is_empty()
+                        && self.name_is_bound_interface_method(name)
+                    {
+                        let ty = self.check_expr(first_arg, None, scopes, state);
+                        prechecked_first = ty.clone();
+                        ty
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(first_ty) = &first_arg_ty {
+                    if let Some(sig) = self.constrained_method_sig(first_ty, name, *span) {
+                        let arg_refs: Vec<&Expr> = args.iter().collect();
+                        return self.check_user_call(
+                            name,
+                            &sig,
+                            &arg_refs,
+                            *span,
+                            expected,
+                            scopes,
+                            state,
+                            prechecked_first.as_ref(),
+                        );
                     }
                 }
                 if let Some(sig) = self.functions.get(name).cloned() {
                     let arg_refs: Vec<&Expr> = args.iter().collect();
-                    return self
-                        .check_user_call(name, &sig, &arg_refs, *span, expected, scopes, state);
+                    return self.check_user_call(
+                        name,
+                        &sig,
+                        &arg_refs,
+                        *span,
+                        expected,
+                        scopes,
+                        state,
+                        prechecked_first.as_ref(),
+                    );
                 }
                 if let Some(b) = builtins::lookup(name) {
-                    return self.check_builtin_call(name, &b, args, *span, scopes, state);
+                    return self.check_builtin_call(
+                        name,
+                        &b,
+                        args,
+                        *span,
+                        scopes,
+                        state,
+                        prechecked_first.as_ref(),
+                    );
                 }
                 self.push_error(*span, format!("undefined function '{}'", name));
-                for arg in args {
+                for (i, arg) in args.iter().enumerate() {
+                    if i == 0 && prechecked_first.is_some() {
+                        continue;
+                    }
                     let _ = self.check_expr(arg, None, scopes, state);
                 }
                 None
@@ -2701,6 +2848,11 @@ impl Checker {
             return None;
         };
         let info = self.structs.get(&struct_name).cloned()?;
+        let inferred_here = !matches!(
+            expected,
+            Some(Type::Generic { name, args })
+                if *name == struct_name && args.len() == info.type_params.len()
+        );
         let mut type_args = Vec::new();
         let mut template_from_expected = false;
         if !info.type_params.is_empty() {
@@ -2849,6 +3001,9 @@ impl Checker {
             }
             return None;
         }
+        if inferred_here && !resolved_args.iter().any(|a| self.has_infer(a)) {
+            self.validate_type_arg_bounds(&struct_name, &resolved_args, span);
+        }
         Some(make_type(&struct_name, resolved_args))
     }
 
@@ -2879,6 +3034,11 @@ impl Checker {
             }
             return None;
         };
+        let inferred_here = !matches!(
+            expected,
+            Some(Type::Generic { name, args })
+                if *name == enum_name && args.len() == info.type_params.len()
+        );
         let mut type_args = Vec::new();
         let mut template_from_expected = false;
         if !info.type_params.is_empty() {
@@ -2964,7 +3124,26 @@ impl Checker {
             }
             return None;
         }
+        if inferred_here && !resolved_args.iter().any(|a| self.has_infer(a)) {
+            self.validate_type_arg_bounds(enum_name, &resolved_args, call_span);
+        }
         Some(make_type(enum_name, resolved_args))
+    }
+
+    fn name_is_bound_interface_method(&self, name: &str) -> bool {
+        for info in self.type_env.params.values() {
+            for bound in &info.bounds {
+                if bound == "Copyable" {
+                    continue;
+                }
+                if let Some(interface) = self.interfaces.get(bound) {
+                    if interface.methods.iter().any(|m| m.name == name) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn check_method_call(
@@ -2978,20 +3157,47 @@ impl Checker {
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         state: &mut MoveState,
     ) -> Option<Type> {
-        if let Some((_, recv_info)) = self.place_of_expr(receiver, None, scopes) {
-            if let Some(sig) = self.constrained_method_sig(&recv_info.ty, method, method_span) {
+        let mut prechecked_receiver: Option<Type> = None;
+        let recv_ty = if let Some((_, recv_info)) = self.place_of_expr(receiver, None, scopes) {
+            Some(recv_info.ty)
+        } else if !self.type_env.params.is_empty() {
+            let ty = self.check_expr(receiver, None, scopes, state);
+            prechecked_receiver = ty.clone();
+            ty
+        } else {
+            None
+        };
+        if let Some(ty) = &recv_ty {
+            if let Some(sig) = self.constrained_method_sig(ty, method, method_span) {
                 let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
                 arg_refs.push(receiver);
                 arg_refs.extend(args.iter());
-                return self
-                    .check_user_call(method, &sig, &arg_refs, span, expected, scopes, state);
+                return self.check_user_call(
+                    method,
+                    &sig,
+                    &arg_refs,
+                    span,
+                    expected,
+                    scopes,
+                    state,
+                    prechecked_receiver.as_ref(),
+                );
             }
         }
         if let Some(sig) = self.functions.get(method).cloned() {
             let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
             arg_refs.push(receiver);
             arg_refs.extend(args.iter());
-            return self.check_user_call(method, &sig, &arg_refs, span, expected, scopes, state);
+            return self.check_user_call(
+                method,
+                &sig,
+                &arg_refs,
+                span,
+                expected,
+                scopes,
+                state,
+                prechecked_receiver.as_ref(),
+            );
         }
         if builtins::lookup(method).is_some() {
             self.push_error(
@@ -3001,7 +3207,9 @@ impl Checker {
         } else {
             self.push_error(method_span, format!("undefined function '{}'", method));
         }
-        let _ = self.check_expr(receiver, None, scopes, state);
+        if prechecked_receiver.is_none() {
+            let _ = self.check_expr(receiver, None, scopes, state);
+        }
         for arg in args {
             let _ = self.check_expr(arg, None, scopes, state);
         }
@@ -3159,9 +3367,13 @@ impl Checker {
         expected: Option<&Type>,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         state: &mut MoveState,
+        prechecked_first: Option<&Type>,
     ) -> Option<Type> {
         if args.len() != sig.params.len() {
-            for arg in args {
+            for (i, arg) in args.iter().enumerate() {
+                if i == 0 && prechecked_first.is_some() {
+                    continue;
+                }
                 let _ = self.check_expr(arg, None, scopes, state);
             }
             self.push_error(
@@ -3192,7 +3404,11 @@ impl Checker {
         }
         for (i, arg) in args.iter().enumerate() {
             let expected_param = self.resolve_infer(&inst_params[i].ty);
-            let actual = self.check_expr(arg, Some(&expected_param), scopes, state);
+            let actual = if i == 0 && prechecked_first.is_some() {
+                Some(prechecked_first.unwrap().clone())
+            } else {
+                self.check_expr(arg, Some(&expected_param), scopes, state)
+            };
             if let Some(a) = &actual {
                 if self.has_infer(&expected_param) && !self.unify_types(&expected_param, a) {
                     self.push_error(
@@ -3265,13 +3481,26 @@ impl Checker {
         expected: Option<&Type>,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         state: &mut MoveState,
+        prechecked_first: Option<&Type>,
     ) -> Option<Type> {
         if !sig.type_params.is_empty() {
-            return self.check_generic_user_call(name, sig, args, span, expected, scopes, state);
+            return self.check_generic_user_call(
+                name,
+                sig,
+                args,
+                span,
+                expected,
+                scopes,
+                state,
+                prechecked_first,
+            );
         }
         if args.len() != sig.params.len() {
             for (i, arg) in args.iter().enumerate() {
                 let expected = sig.params.get(i).map(|p| &p.ty);
+                if i == 0 && prechecked_first.is_some() {
+                    continue;
+                }
                 let _ = self.check_expr(arg, expected, scopes, state);
             }
             self.push_error(
@@ -3332,7 +3561,11 @@ impl Checker {
                 .as_ref()
                 .map(|(place, _)| self.place_unavailable_label(place, state).is_none())
                 .unwrap_or(false);
-            let actual = self.check_expr(args[i], Some(expected), scopes, state);
+            let actual = if i == 0 && prechecked_first.is_some() {
+                Some(prechecked_first.unwrap().clone())
+            } else {
+                self.check_expr(args[i], Some(expected), scopes, state)
+            };
             if let Some(actual) = &actual {
                 if actual != expected {
                     self.push_error(
@@ -3430,10 +3663,15 @@ impl Checker {
         span: Span,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         state: &mut MoveState,
+        prechecked_first: Option<&Type>,
     ) -> Option<Type> {
         let mut arg_types = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
-            arg_types.push(self.check_expr(arg, sig.params.get(i), scopes, state));
+            if i == 0 && prechecked_first.is_some() {
+                arg_types.push(Some(prechecked_first.unwrap().clone()));
+            } else {
+                arg_types.push(self.check_expr(arg, sig.params.get(i), scopes, state));
+            }
         }
         if args.len() != sig.params.len() {
             self.push_error(
@@ -4938,6 +5176,47 @@ mod tests {
             errs("int f(string a, string b) { return a < b; }"),
             vec!["cannot apply '<' to string and string"]
         );
+    }
+
+    #[test]
+    fn rejects_m3_inferred_generic_bound_violations() {
+        assert_eq!(
+            errs("struct Point { int x; } struct Sorted<T: Ordered> { T value; } int main() { Sorted s = { value = Point { 1 } }; return 0; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': no matching function 'less'"]
+        );
+        assert_eq!(
+            errs("struct File { int id; } void drop(inout File f) {} struct Box<T: Copyable> { T value; } int main() { Box b = { value = File { 1 } }; return 0; }"),
+            vec!["type 'File' does not satisfy constraint 'Copyable'"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } enum Sorted<T: Ordered> { One(T value), Zero } int main() { Sorted.One(Point { 1 }); return 0; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': no matching function 'less'"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } enum Sorted<T: Ordered> { One(T value), Zero } int main() { Sorted s = One(Point { 1 }); return 0; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': no matching function 'less'"]
+        );
+    }
+
+    #[test]
+    fn handles_m3_phantom_parameters_in_layout_cycles() {
+        ok("struct Phantom<T> { int x; } struct Node { Phantom<Node> p; }");
+        ok("struct Phantom<T> { int x; } struct A { Phantom<B> p; } struct B { A a; }");
+        ok("struct Phantom<T> { int x; } struct Wrap<T> { T value; } struct Node { Wrap<Phantom<Node>> w; }");
+        assert_eq!(
+            errs("struct Wrap<T> { T value; } struct Node { Wrap<Node> w; }"),
+            vec!["type 'Node' has infinite size"]
+        );
+        assert_eq!(
+            errs("struct Wrap<T> { T value; } struct A { Wrap<B> w; } struct B { A a; }"),
+            vec!["type 'A' has infinite size", "type 'B' has infinite size"]
+        );
+    }
+
+    #[test]
+    fn checks_m3_constrained_calls_on_temporary_receivers() {
+        ok("T pass<T: Ordered>(take T x) { return x; } bool check<T: Ordered>(take T a, take T b) { return pass(a).less(b); }");
+        ok("T pass<T: Ordered>(take T x) { return x; } bool check<T: Ordered>(take T a, take T b) { return less(pass(a), b); }");
     }
 
     #[test]
