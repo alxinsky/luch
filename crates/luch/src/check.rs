@@ -7,6 +7,10 @@ use crate::diag::Diagnostic;
 use crate::span::Span;
 
 pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
+    check_with_info(program).map(|_| ())
+}
+
+pub fn check_with_info(program: &Program) -> Result<CheckInfo, Vec<Diagnostic>> {
     let mut checker = Checker {
         structs: HashMap::new(),
         enums: HashMap::new(),
@@ -19,13 +23,41 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
         next_infer: 0,
         type_env: TypeEnv::default(),
         infer_subst: HashMap::new(),
+        fn_ctx: None,
+        catch_stack: Vec::new(),
+        info: CheckInfo::default(),
     };
     checker.check_program(program);
     if checker.errors.is_empty() {
-        Ok(())
+        Ok(checker.info)
     } else {
         Err(checker.errors)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnMode {
+    Plain,
+    ResultSuccess,
+    ResultError,
+}
+
+#[derive(Clone, Debug)]
+pub struct TryInfo {
+    pub operand_ty: Type,
+    pub success_ty: Type,
+    pub error_ty: Type,
+    pub used: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct CheckInfo {
+    pub return_modes: HashMap<(usize, usize), ReturnMode>,
+    pub try_infos: HashMap<(usize, usize), TryInfo>,
+}
+
+fn span_key(span: Span) -> (usize, usize) {
+    (span.start, span.end)
 }
 
 #[derive(Clone)]
@@ -116,6 +148,41 @@ enum SatisfyFailure {
     WrongSignature(String),
 }
 
+#[derive(Clone)]
+struct FnContext {
+    name: String,
+    ret: Type,
+    function: Function,
+}
+
+#[derive(Clone)]
+struct CatchFrame {
+    fallback: Option<Type>,
+}
+
+#[derive(Clone)]
+struct StmtResult {
+    continues: bool,
+    catch_states: Vec<MoveState>,
+}
+
+impl StmtResult {
+    fn continues() -> Self {
+        StmtResult {
+            continues: true,
+            catch_states: Vec::new(),
+        }
+    }
+
+    fn exits() -> Self {
+        StmtResult {
+            continues: false,
+            catch_states: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Checker {
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
@@ -128,6 +195,9 @@ struct Checker {
     next_infer: u32,
     type_env: TypeEnv,
     infer_subst: HashMap<u32, Type>,
+    fn_ctx: Option<FnContext>,
+    catch_stack: Vec<CatchFrame>,
+    info: CheckInfo,
 }
 
 impl Checker {
@@ -815,6 +885,12 @@ impl Checker {
     fn check_function(&mut self, f: &Function) {
         let saved_env = std::mem::take(&mut self.type_env);
         let saved_infer = std::mem::take(&mut self.infer_subst);
+        let saved_fn = self.fn_ctx.replace(FnContext {
+            name: f.name.clone(),
+            ret: f.ret.clone(),
+            function: f.clone(),
+        });
+        let saved_catch = std::mem::take(&mut self.catch_stack);
         self.type_env = self.build_type_env(&f.type_params);
         let mut scopes: Vec<HashMap<String, VarInfo>> = vec![HashMap::new()];
         let mut types_valid = true;
@@ -847,11 +923,13 @@ impl Checker {
         }
         if types_valid {
             let mut state = MoveState::default();
-            let returns = self.check_stmts(&f.body.stmts, &mut scopes, f, &mut state);
-            if f.ret != Type::Void && !returns {
+            let flow = self.check_stmts(&f.body.stmts, &mut scopes, f, &mut state);
+            if f.ret != Type::Void && flow.continues {
                 self.push_error(f.span, format!("missing return in function '{}'", f.name));
             }
         }
+        self.fn_ctx = saved_fn;
+        self.catch_stack = saved_catch;
         self.type_env = saved_env;
         self.infer_subst = saved_infer;
     }
@@ -1252,14 +1330,19 @@ impl Checker {
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
         state: &mut MoveState,
-    ) -> bool {
-        let mut returns = false;
+    ) -> StmtResult {
+        let mut result = StmtResult::continues();
         for stmt in stmts {
-            if self.check_stmt(stmt, scopes, f, state) {
-                returns = true;
+            if result.continues {
+                let next = self.check_stmt(stmt, scopes, f, state);
+                result.catch_states.extend(next.catch_states);
+                result.continues = next.continues;
+            } else {
+                let mut dummy = state.clone();
+                let _ = self.check_stmt(stmt, scopes, f, &mut dummy);
             }
         }
-        returns
+        result
     }
 
     fn check_block(
@@ -1268,11 +1351,11 @@ impl Checker {
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
         state: &mut MoveState,
-    ) -> bool {
+    ) -> StmtResult {
         scopes.push(HashMap::new());
-        let returns = self.check_stmts(&block.stmts, scopes, f, state);
+        let result = self.check_stmts(&block.stmts, scopes, f, state);
         scopes.pop();
-        returns
+        result
     }
 
     fn push_error(&mut self, span: Span, message: impl Into<String>) {
@@ -1285,7 +1368,7 @@ impl Checker {
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
         state: &mut MoveState,
-    ) -> bool {
+    ) -> StmtResult {
         match stmt {
             Stmt::Let {
                 is_const,
@@ -1381,7 +1464,7 @@ impl Checker {
                         },
                     );
                 }
-                false
+                StmtResult::continues()
             }
             Stmt::Assign {
                 target,
@@ -1445,14 +1528,83 @@ impl Checker {
                         self.reinit_place(&key, state);
                     }
                 }
-                false
+                StmtResult::continues()
             }
             Stmt::Fail { span, value } => {
-                let _ = value;
-                self.push_error(*span, "fail is not supported yet");
-                false
+                let Some(ctx) = self.fn_ctx.clone() else {
+                    let _ = self.check_expr(value, None, scopes, state);
+                    return StmtResult::exits();
+                };
+                let Some((_success, error_ty)) = result_parts(&ctx.ret) else {
+                    let _ = self.check_expr(value, None, scopes, state);
+                    self.push_error(*span, "fail is only allowed in a function returning Result");
+                    return StmtResult::exits();
+                };
+                let error_ty = self.resolve_infer(&error_ty);
+                if let Some(t) = self.consume_owned(value, Some(&error_ty), scopes, state) {
+                    if t != error_ty {
+                        self.push_error(
+                            *span,
+                            format!(
+                                "fail expression must have error type {}, found {}",
+                                error_ty, t
+                            ),
+                        );
+                    }
+                }
+                StmtResult::exits()
             }
             Stmt::Return { value, span } => {
+                if let Some(frame) = self.catch_stack.last().cloned() {
+                    match value {
+                        Some(expr) => match frame.fallback {
+                            Some(fallback) => {
+                                let expected = self.resolve_infer(&fallback);
+                                let actual = if self.has_infer(&expected) {
+                                    self.consume_owned_template(expr, &expected, scopes, state)
+                                } else {
+                                    self.consume_owned(expr, Some(&expected), scopes, state)
+                                };
+                                let expected_now = self.resolve_infer(&expected);
+                                if let Some(t) = actual {
+                                    if t != expected_now {
+                                        self.push_error(
+                                            *span,
+                                            format!(
+                                                "catch fallback must return {}, found {}",
+                                                expected_now, t
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            None => {
+                                let _ = self.check_expr(expr, None, scopes, state);
+                                self.push_error(
+                                    *span,
+                                    "catch fallback cannot return a value when try/catch result is unused",
+                                );
+                            }
+                        },
+                        None => {
+                            if let Some(fallback) = frame.fallback {
+                                let expected = self.resolve_infer(&fallback);
+                                self.push_error(
+                                    *span,
+                                    format!(
+                                        "catch fallback must return a value of type {}",
+                                        expected
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    let catches = vec![state.clone()];
+                    return StmtResult {
+                        continues: false,
+                        catch_states: catches,
+                    };
+                }
                 match value {
                     Some(expr) => {
                         if f.ret == Type::Void {
@@ -1488,7 +1640,7 @@ impl Checker {
                         }
                     }
                 }
-                true
+                StmtResult::exits()
             }
             Stmt::If(ifstmt) => self.check_if(ifstmt, scopes, f, state),
             Stmt::While { cond, body, .. } => {
@@ -1502,9 +1654,21 @@ impl Checker {
                     }
                 }
                 let mut body_state = cond_state.clone();
-                let _ = self.check_block(body, scopes, f, &mut body_state);
-                *state = union_states(&cond_state, &body_state);
-                false
+                let body_result = self.check_block(body, scopes, f, &mut body_state);
+                let continuing_body = if body_result.continues {
+                    Some(&body_state)
+                } else {
+                    None
+                };
+                *state = if let Some(body_state) = continuing_body {
+                    union_states(&cond_state, body_state)
+                } else {
+                    cond_state
+                };
+                StmtResult {
+                    continues: true,
+                    catch_states: body_result.catch_states,
+                }
             }
             Stmt::Switch {
                 scrutinee,
@@ -1513,7 +1677,9 @@ impl Checker {
             } => self.check_switch(scrutinee, arms, *span, scopes, f, state),
             Stmt::Block(block) => self.check_block(block, scopes, f, state),
             Stmt::Expr(expr) => {
-                if !matches!(
+                if matches!(expr, Expr::Try { .. }) {
+                    let _ = self.check_try_expr(expr, None, false, scopes, state);
+                } else if !matches!(
                     expr,
                     Expr::Call { .. } | Expr::MethodCall { .. } | Expr::QualifiedCall { .. }
                 ) {
@@ -1524,7 +1690,7 @@ impl Checker {
                 } else {
                     let _ = self.check_expr(expr, None, scopes, state);
                 }
-                false
+                StmtResult::continues()
             }
         }
     }
@@ -1566,7 +1732,7 @@ impl Checker {
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
         state: &mut MoveState,
-    ) -> bool {
+    ) -> StmtResult {
         match &ifstmt.cond {
             IfCond::Expr(cond) => {
                 if let Some(t) = self.check_expr(cond, None, scopes, state) {
@@ -1579,16 +1745,16 @@ impl Checker {
                 }
                 let pre_state = state.clone();
                 let mut then_state = pre_state.clone();
-                let then_returns = self.check_block(&ifstmt.then_block, scopes, f, &mut then_state);
+                let then_result = self.check_block(&ifstmt.then_block, scopes, f, &mut then_state);
                 let mut else_state = pre_state.clone();
-                let else_returns = self.check_else(&ifstmt.else_branch, scopes, f, &mut else_state);
+                let else_result = self.check_else(&ifstmt.else_branch, scopes, f, &mut else_state);
                 self.join_if(
                     state,
                     pre_state,
                     then_state,
-                    then_returns,
+                    then_result,
                     else_state,
-                    else_returns,
+                    else_result,
                 )
             }
             IfCond::Is {
@@ -1616,18 +1782,18 @@ impl Checker {
                         &mut then_state,
                     );
                 }
-                let then_returns =
+                let then_result =
                     self.check_stmts(&ifstmt.then_block.stmts, scopes, f, &mut then_state);
                 scopes.pop();
                 let mut else_state = pre_state.clone();
-                let else_returns = self.check_else(&ifstmt.else_branch, scopes, f, &mut else_state);
+                let else_result = self.check_else(&ifstmt.else_branch, scopes, f, &mut else_state);
                 self.join_if(
                     state,
                     pre_state,
                     then_state,
-                    then_returns,
+                    then_result,
                     else_state,
-                    else_returns,
+                    else_result,
                 )
             }
         }
@@ -1639,11 +1805,11 @@ impl Checker {
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
         state: &mut MoveState,
-    ) -> bool {
+    ) -> StmtResult {
         match else_branch {
             Some(ElseBranch::Else(block)) => self.check_block(block, scopes, f, state),
             Some(ElseBranch::ElseIf(inner)) => self.check_if(inner, scopes, f, state),
-            None => false,
+            None => StmtResult::continues(),
         }
     }
 
@@ -1652,22 +1818,22 @@ impl Checker {
         state: &mut MoveState,
         pre_state: MoveState,
         then_state: MoveState,
-        then_returns: bool,
+        then_result: StmtResult,
         else_state: MoveState,
-        else_returns: bool,
-    ) -> bool {
-        if then_returns && else_returns {
-            *state = pre_state;
-            true
-        } else if then_returns {
-            *state = else_state;
-            false
-        } else if else_returns {
-            *state = then_state;
-            false
-        } else {
-            *state = union_states(&then_state, &else_state);
-            false
+        else_result: StmtResult,
+    ) -> StmtResult {
+        let continues = then_result.continues || else_result.continues;
+        *state = match (then_result.continues, else_result.continues) {
+            (true, true) => union_states(&then_state, &else_state),
+            (true, false) => then_state,
+            (false, true) => else_state,
+            (false, false) => pre_state,
+        };
+        let mut catch_states = then_result.catch_states;
+        catch_states.extend(else_result.catch_states);
+        StmtResult {
+            continues,
+            catch_states,
         }
     }
 
@@ -1679,7 +1845,7 @@ impl Checker {
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
         state: &mut MoveState,
-    ) -> bool {
+    ) -> StmtResult {
         let scrutinee_ty = self.check_expr(scrutinee, None, scopes, state);
         let scrutinee_place = self
             .place_of_expr(scrutinee, None, scopes)
@@ -1697,20 +1863,21 @@ impl Checker {
             .and_then(|(name, _)| self.enums.get(name).cloned());
         let mut seen_default = false;
         let mut covered: HashSet<String> = HashSet::new();
-        let mut all_arms_return = true;
+        let mut all_arms_exit = true;
         let pre_state = state.clone();
         let mut continuing: Vec<MoveState> = Vec::new();
+        let mut catch_states: Vec<MoveState> = Vec::new();
 
         for arm in arms {
             let mut arm_state = pre_state.clone();
-            let arm_returns;
+            let arm_result;
             if arm.is_default {
                 if seen_default {
                     self.push_error(arm.span, "duplicate default case");
                 }
                 seen_default = true;
                 scopes.push(HashMap::new());
-                arm_returns = self.check_stmts(&arm.body, scopes, f, &mut arm_state);
+                arm_result = self.check_stmts(&arm.body, scopes, f, &mut arm_state);
                 scopes.pop();
             } else {
                 scopes.push(HashMap::new());
@@ -1743,11 +1910,12 @@ impl Checker {
                         }
                     }
                 }
-                arm_returns = self.check_stmts(&arm.body, scopes, f, &mut arm_state);
+                arm_result = self.check_stmts(&arm.body, scopes, f, &mut arm_state);
                 scopes.pop();
             }
-            all_arms_return &= arm_returns;
-            if !arm_returns {
+            all_arms_exit &= !arm_result.continues;
+            catch_states.extend(arm_result.catch_states);
+            if arm_result.continues {
                 continuing.push(arm_state);
             }
         }
@@ -1782,6 +1950,13 @@ impl Checker {
             seen_default
         };
 
+        if exhaustive && all_arms_exit {
+            *state = pre_state;
+            return StmtResult {
+                continues: false,
+                catch_states,
+            };
+        }
         if continuing.is_empty() {
             *state = pre_state;
         } else {
@@ -1791,7 +1966,10 @@ impl Checker {
             }
             *state = merged;
         }
-        exhaustive && all_arms_return
+        StmtResult {
+            continues: true,
+            catch_states,
+        }
     }
 
     fn check_pattern(
@@ -2269,6 +2447,174 @@ impl Checker {
             .map(|(p, _)| p.name.clone())
     }
 
+    fn check_try_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        used: bool,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        let Expr::Try {
+            expr: operand,
+            catch,
+            span,
+        } = expr
+        else {
+            return None;
+        };
+        let t_hint = if used {
+            expected
+                .map(|t| self.resolve_infer(t))
+                .unwrap_or_else(|| self.fresh_infer())
+        } else {
+            self.fresh_infer()
+        };
+        let e_hint = self.fresh_infer();
+        let operand_expected = Type::Generic {
+            name: "Result".into(),
+            args: vec![t_hint, e_hint],
+        };
+        let actual = self.check_expr(operand, Some(&operand_expected), scopes, state)?;
+        let actual_ty = self.resolve_infer(&actual);
+        let Some((success_ty, error_ty)) = result_parts(&actual_ty) else {
+            self.push_error(
+                *span,
+                format!("try operand must have type Result, found {}", actual_ty),
+            );
+            return None;
+        };
+        let success_ty = self.resolve_infer(&success_ty);
+        let error_ty = self.resolve_infer(&error_ty);
+        let result_ty = make_type("Result", vec![success_ty.clone(), error_ty.clone()]);
+        self.consume_place_if_needed(operand, &result_ty, scopes, state);
+        let Some(catch_clause) = catch else {
+            let fn_error = match self.fn_ctx.as_ref().and_then(|ctx| result_parts(&ctx.ret)) {
+                Some((_, err)) => self.resolve_infer(&err),
+                None => {
+                    self.push_error(
+                        *span,
+                        "try without catch requires a function returning Result",
+                    );
+                    let operand_ty =
+                        make_type("Result", vec![success_ty.clone(), error_ty.clone()]);
+                    self.info.try_infos.insert(
+                        span_key(*span),
+                        TryInfo {
+                            operand_ty,
+                            success_ty: success_ty.clone(),
+                            error_ty,
+                            used,
+                        },
+                    );
+                    return Some(success_ty);
+                }
+            };
+            let mut error_ty = error_ty;
+            if self.has_infer(&error_ty) && !self.has_infer(&fn_error) {
+                let _ = self.unify_types(&error_ty, &fn_error);
+                error_ty = self.resolve_infer(&error_ty);
+            }
+            if self.has_infer(&error_ty) {
+                self.push_error(*span, "cannot infer try error type");
+            } else if error_ty != fn_error {
+                let fname = self
+                    .fn_ctx
+                    .as_ref()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                self.push_error(
+                    *span,
+                    format!(
+                        "try error type {} does not match function '{}' error type {}",
+                        error_ty, fname, fn_error
+                    ),
+                );
+            }
+            let success_ty = self.resolve_infer(&success_ty);
+            if used && self.has_infer(&success_ty) {
+                self.push_error(*span, "cannot infer try success type");
+            }
+            let operand_ty = make_type("Result", vec![success_ty.clone(), error_ty.clone()]);
+            self.info.try_infos.insert(
+                span_key(*span),
+                TryInfo {
+                    operand_ty,
+                    success_ty: success_ty.clone(),
+                    error_ty,
+                    used,
+                },
+            );
+            return Some(success_ty);
+        };
+        let f = self
+            .fn_ctx
+            .as_ref()
+            .map(|c| c.function.clone())
+            .unwrap_or_else(|| Function {
+                name: String::new(),
+                type_params: Vec::new(),
+                params: Vec::new(),
+                ret: Type::Void,
+                ret_span: *span,
+                body: Block {
+                    stmts: Vec::new(),
+                    span: *span,
+                },
+                span: *span,
+            });
+        scopes.push(HashMap::new());
+        let id = self.new_var_id();
+        scopes.last_mut().unwrap().insert(
+            catch_clause.binder.clone(),
+            VarInfo {
+                ty: error_ty.clone(),
+                kind: VarKind::Mutable,
+                id,
+            },
+        );
+        self.catch_stack.push(CatchFrame {
+            fallback: if used { Some(success_ty.clone()) } else { None },
+        });
+        let mut catch_state = state.clone();
+        let catch_result = self.check_stmts(&catch_clause.body.stmts, scopes, &f, &mut catch_state);
+        self.catch_stack.pop();
+        scopes.pop();
+        if used && catch_result.continues {
+            self.push_error(
+                catch_clause.body.span,
+                "catch block must return a fallback value or diverge",
+            );
+        }
+        let success_ty = self.resolve_infer(&success_ty);
+        let error_ty = self.resolve_infer(&error_ty);
+        if used && self.has_infer(&success_ty) {
+            self.push_error(*span, "cannot infer try success type");
+        }
+        if self.has_infer(&error_ty) {
+            self.push_error(*span, "cannot infer try error type");
+        }
+        let mut merged = state.clone();
+        for s in &catch_result.catch_states {
+            merged = union_states(&merged, s);
+        }
+        if catch_result.continues {
+            merged = union_states(&merged, &catch_state);
+        }
+        *state = merged;
+        let operand_ty = make_type("Result", vec![success_ty.clone(), error_ty.clone()]);
+        self.info.try_infos.insert(
+            span_key(*span),
+            TryInfo {
+                operand_ty,
+                success_ty: success_ty.clone(),
+                error_ty,
+                used,
+            },
+        );
+        Some(success_ty)
+    }
+
     fn check_expr(
         &mut self,
         expr: &Expr,
@@ -2293,6 +2639,11 @@ impl Checker {
         state: &mut MoveState,
     ) -> Option<Type> {
         match expr {
+            Expr::Try { .. } => {
+                let actual = self.check_try_expr(expr, Some(&exp), true, scopes, state)?;
+                let _ = self.unify_types(&exp, &actual);
+                Some(self.resolve_infer(&actual))
+            }
             Expr::StructLiteral {
                 type_name,
                 fields,
@@ -2721,10 +3072,7 @@ impl Checker {
                 scopes,
                 state,
             ),
-            Expr::Try { span, .. } => {
-                self.push_error(*span, "try expressions are not supported yet");
-                None
-            }
+            Expr::Try { .. } => self.check_try_expr(expr, expected, true, scopes, state),
             Expr::Call { name, args, span } => {
                 if let Some(exp) = expected {
                     if let Some((enum_name, _, info)) = self.enum_parts(exp) {
@@ -3780,6 +4128,15 @@ fn unify_types_with(template: &Type, actual: &Type, subst: &mut HashMap<u32, Typ
         | (Type::Void, Type::Void)
         | (Type::SelfType, Type::SelfType) => true,
         _ => false,
+    }
+}
+
+fn result_parts(ty: &Type) -> Option<(Type, Type)> {
+    match ty {
+        Type::Generic { name, args } if name == "Result" && args.len() == 2 => {
+            Some((args[0].clone(), args[1].clone()))
+        }
+        _ => None,
     }
 }
 
@@ -5244,6 +5601,191 @@ mod tests {
         assert_eq!(
             diag_positions(src),
             vec![(5, 14, "cannot apply '<' to Point and Point".to_string())]
+        );
+    }
+
+    fn check_info(src: &str) -> CheckInfo {
+        let tokens = lex(src).unwrap();
+        let program = parse(&tokens).unwrap();
+        let program = crate::prelude::merge(program);
+        check_with_info(&program).unwrap()
+    }
+
+    #[test]
+    fn checks_m4_try_propagation_and_fail_typing() {
+        ok("Result<int, string> parse() { return Error(\"bad\"); } Result<int, string> f() { int n = try parse(); return Ok(n); }");
+        assert_eq!(
+            errs("int f(Result<int, string> r) { int n = try r; return n; }"),
+            vec!["try without catch requires a function returning Result"]
+        );
+        assert_eq!(
+            errs("Result<int, string> f(Result<int, int> r) { int n = try r; return Ok(n); }"),
+            vec!["try error type int does not match function 'f' error type string"]
+        );
+        assert_eq!(
+            errs("Result<int, string> f() { int n = try 5; return Ok(n); }"),
+            vec!["try operand must have type Result, found int"]
+        );
+        assert_eq!(
+            errs("int f() { try 5; return 0; }"),
+            vec!["try operand must have type Result, found int"]
+        );
+        ok("Result<int, string> f(bool b) { if (b) { fail \"no\"; } return Ok(1); }");
+        ok("Result<int, string> f() { fail \"no\"; }");
+        assert_eq!(
+            errs("int f() { fail \"x\"; }"),
+            vec!["fail is only allowed in a function returning Result"]
+        );
+        assert_eq!(
+            errs("Result<int, string> f() { fail 1; }"),
+            vec!["fail expression must have error type string, found int"]
+        );
+        ok("Result<int, string> f(Result<int, string> r) { while (true) { int n = try r; return Ok(n); } return Error(\"e\"); }");
+        ok("Result<int, string> f(Result<int, string> r) { int n = try r catch e { fail e; }; return Ok(n); }");
+    }
+
+    #[test]
+    fn checks_m4_try_catch_binding_and_fallback_rules() {
+        ok("void consume(take string s) {} int f(Result<int, string> r) { int n = try r catch err { print_string(err); err = \"other\"; consume(err); return 8080; }; return n; }");
+        ok("int f(Result<int, string> r) { int n = try r catch e { return 1; }; return n; }");
+        assert_eq!(
+            errs("int f(Result<int, string> r) { int n = try r catch e { print_string(e); }; return n; }"),
+            vec!["catch block must return a fallback value or diverge"]
+        );
+        assert_eq!(
+            errs("int f(Result<int, string> r) { int n = try r catch e { return; }; return n; }"),
+            vec!["catch fallback must return a value of type int"]
+        );
+        assert_eq!(
+            errs("int f(Result<int, string> r) { int n = try r catch e { return \"x\"; }; return n; }"),
+            vec!["catch fallback must return int, found string"]
+        );
+        ok("int f(Result<int, string> r) { try r catch e { print_string(e); }; return 0; }");
+        ok("int f(Result<int, string> r) { try r catch e { return; }; return 0; }");
+        assert_eq!(
+            errs("int f(Result<int, string> r) { try r catch e { return 1; }; return 0; }"),
+            vec!["catch fallback cannot return a value when try/catch result is unused"]
+        );
+        assert_eq!(
+            errs("int f(Result<int, string> r) { try r catch e { return; }; }"),
+            vec!["missing return in function 'f'"]
+        );
+        ok("Result<int, string> f(Result<int, string> r) { int n = try r catch e { fail e; }; return Ok(n); }");
+        ok("Result<int, string> f(Result<int, string> r, bool c) { int n = try r catch e { if (c) { return 1; } else { fail e; } }; return Ok(n); }");
+        assert_eq!(
+            errs("int f(Result<int, string> r, bool c) { int n = try r catch e { if (c) { return 1; } }; return n; }"),
+            vec!["catch block must return a fallback value or diverge"]
+        );
+        ok("int f(Result<int, string> r) { int n = try r catch e { { if (true) { while (true) { return 3; } } return 4; } }; return n; }");
+        ok("int f(Result<int, string> r) { int n = try r catch e { int x = 1; switch x { case 1: return 3; default: return 4; } }; return n; }");
+        assert_eq!(
+            errs("int f(Result<int, string> r) { int n = try r catch e { print_string(e); return 0; }; print_string(e); return n; }"),
+            vec!["undefined variable 'e'"]
+        );
+        assert_eq!(
+            errs("void consume(take string s) {} int f(Result<int, string> r) { int n = try r catch e { consume(e); print_string(e); return 0; }; return n; }"),
+            vec!["use of moved value 'e'"]
+        );
+        ok("void consume(take string s) {} int f(Result<int, string> r) { int n = try r catch e { consume(e); e = \"x\"; print_string(e); return 0; }; return n; }");
+    }
+
+    #[test]
+    fn checks_m4_nested_try_catch_and_control_flow() {
+        ok("Result<int, string> inner() { return Error(\"x\"); } int f(Result<int, string> r) { int n = try r catch e { int m = try inner() catch e2 { return 2; }; return m; }; return n; }");
+        ok("Result<int, string> inner() { return Error(\"x\"); } Result<int, string> f(Result<int, string> r) { int n = try r catch e { int m = try inner() catch e2 { fail e2; }; return m; }; return Ok(n); }");
+        ok("Result<int, int> inner_int() { return Error(0); } int f(Result<int, string> r) { int n = try r catch e { return try inner_int() catch e2 { return e2; }; }; return n; }");
+        ok("int f(Result<int, string> r) { int n = try r catch e { while (true) { if (true) { return 3; } return 4; } return 5; }; return n; }");
+        assert_eq!(
+            errs("int f(Result<int, string> r) { int n = try r catch e { int m = try 5 catch e2 { return 0; }; return m; }; return n; }"),
+            vec!["try operand must have type Result, found int"]
+        );
+    }
+
+    #[test]
+    fn checks_m4_catch_moves_and_try_operand_consumption() {
+        ok("int g(Result<int, string> r) { int a = try r catch e { return 0; }; int b = try r catch e { return 1; }; return a + b; }");
+        assert_eq!(
+            errs("struct F { int id; } void drop(inout F f) {} void consume(take F f) {} void consume_result(take Result<F, string> r) {} int f(take Result<F, string> r) { F x = try r catch e { return F { 0 }; }; consume(x); consume_result(r); return 0; }"),
+            vec!["use of moved value 'r'"]
+        );
+        assert_eq!(
+            errs("struct F { int id; } void drop(inout F f) {} void consume(take F f) {} int f(Result<int, string> r) { F x = F { 1 }; int n = try r catch e { consume(x); return 0; }; return x.id; }"),
+            vec!["use of moved value 'x'"]
+        );
+        ok("struct F { int id; } void drop(inout F f) {} void consume(take F f) {} Result<int, string> f(Result<int, string> r) { F x = F { 1 }; int n = try r catch e { consume(x); fail e; }; return Ok(x.id + n); }");
+        ok("Result<T, E> prop<T, E>(take Result<T, E> r) { T v = try r; return Ok(v); }");
+        assert_eq!(
+            errs("Result<T, E> prop<T, E>(Result<T, E> r) { T v = try r; return Ok(v); }"),
+            vec!["cannot copy value of type 'Result<T, E>' without 'Copyable' constraint"]
+        );
+        ok("Result<T, E> prop<T: Copyable, E: Copyable>(Result<T, E> r) { T v = try r; return Ok(v); }");
+    }
+
+    #[test]
+    fn checks_m4_generic_result_errors() {
+        ok("Result<T, E> id_result<T, E>(take Result<T, E> r) { T v = try r; return Ok(v); }");
+        assert_eq!(
+            errs("Result<T, E> bad<T, E>(take Result<T, string> r) { T v = try r; return Ok(v); }"),
+            vec!["try error type string does not match function 'bad' error type E"]
+        );
+        ok("Result<T, E> failer<T, E>(take E e) { fail e; }");
+        assert_eq!(
+            errs("Result<T, E> bad<T, E>(take T x) { fail x; }"),
+            vec!["fail expression must have error type E, found T"]
+        );
+    }
+
+    #[test]
+    fn checks_m4_try_info_annotations() {
+        let info = check_info(
+            "int f(Result<int, string> r) { int n = try r catch e { return 1; }; return n; }",
+        );
+        assert_eq!(info.try_infos.len(), 1);
+        let ti = info.try_infos.values().next().unwrap();
+        assert_eq!(
+            ti.operand_ty,
+            Type::Generic {
+                name: "Result".into(),
+                args: vec![Type::Int, Type::String]
+            }
+        );
+        assert_eq!(ti.success_ty, Type::Int);
+        assert_eq!(ti.error_ty, Type::String);
+        assert!(ti.used);
+        let info = check_info(
+            "int f(Result<int, string> r) { try r catch e { print_string(e); }; return 0; }",
+        );
+        assert!(!info.try_infos.values().next().unwrap().used);
+    }
+
+    #[test]
+    fn checks_m4_error_diagnostics_report_exact_spans() {
+        let src = "// αβγ\r\nResult<int, int> g() { return Ok(1); }\r\nResult<int, string> f() {\r\n    int n = try g();\r\n    return Ok(n);\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                4,
+                13,
+                "try error type int does not match function 'f' error type string".to_string()
+            )]
+        );
+        let src = "// αβγ\r\nint main() {\r\n    fail \"x\";\r\n    return 0;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                3,
+                5,
+                "fail is only allowed in a function returning Result".to_string()
+            )]
+        );
+        let src = "// αβγ\r\nResult<int, string> g() { return Error(\"e\"); }\r\nint f(Result<int, string> r) {\r\n    int n = try r catch e {\r\n        return \"x\";\r\n    };\r\n    return n;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                5,
+                9,
+                "catch fallback must return int, found string".to_string()
+            )]
         );
     }
 }
