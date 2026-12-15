@@ -12,7 +12,9 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
         enums: HashMap::new(),
         type_order: Vec::new(),
         functions: HashMap::new(),
+        drops: HashMap::new(),
         errors: Vec::new(),
+        next_var_id: 0,
     };
     checker.check_program(program);
     if checker.errors.is_empty() {
@@ -23,8 +25,14 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
 }
 
 #[derive(Clone)]
+struct ParamSig {
+    ty: Type,
+    convention: ParamConvention,
+}
+
+#[derive(Clone)]
 struct FnSig {
-    params: Vec<Type>,
+    params: Vec<ParamSig>,
     ret: Type,
 }
 
@@ -32,13 +40,40 @@ struct FnSig {
 enum VarKind {
     Mutable,
     Const,
-    Param,
+    ReadOnlyParam,
+    InoutParam,
+    TakeParam,
+    ReadOnlyBinding,
 }
 
 #[derive(Clone)]
 struct VarInfo {
     ty: Type,
     kind: VarKind,
+    id: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PlaceKey {
+    var: usize,
+    root: String,
+    path: Vec<String>,
+}
+
+impl PlaceKey {
+    fn display(&self) -> String {
+        let mut out = self.root.clone();
+        for part in &self.path {
+            out.push('.');
+            out.push_str(part);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Default)]
+struct MoveState {
+    moved: HashSet<PlaceKey>,
 }
 
 #[derive(Clone)]
@@ -58,7 +93,9 @@ struct Checker {
     enums: HashMap<String, EnumInfo>,
     type_order: Vec<String>,
     functions: HashMap<String, FnSig>,
+    drops: HashMap<String, ()>,
     errors: Vec<Diagnostic>,
+    next_var_id: usize,
 }
 
 impl Checker {
@@ -100,20 +137,31 @@ impl Checker {
             }
         }
 
-        let mut duplicate = vec![false; program.functions.len()];
+        let mut skip_functions = vec![false; program.functions.len()];
         for (i, f) in program.functions.iter().enumerate() {
+            if f.name == "drop" {
+                self.validate_drop_decl(f, i, &mut skip_functions);
+                continue;
+            }
             if self.functions.contains_key(&f.name) {
                 self.errors.push(Diagnostic::new(
                     f.span,
                     format!("duplicate function '{}'", f.name),
                 ));
-                duplicate[i] = true;
+                skip_functions[i] = true;
                 continue;
             }
             self.functions.insert(
                 f.name.clone(),
                 FnSig {
-                    params: f.params.iter().map(|p| p.ty.clone()).collect(),
+                    params: f
+                        .params
+                        .iter()
+                        .map(|p| ParamSig {
+                            ty: p.ty.clone(),
+                            convention: p.convention,
+                        })
+                        .collect(),
                     ret: f.ret.clone(),
                 },
             );
@@ -131,10 +179,50 @@ impl Checker {
         self.check_type_cycles();
 
         for (i, f) in program.functions.iter().enumerate() {
-            if duplicate[i] {
+            if skip_functions[i] {
                 continue;
             }
             self.check_function(f);
+        }
+    }
+
+    fn validate_drop_decl(&mut self, f: &Function, i: usize, skip_functions: &mut [bool]) {
+        let mut valid = true;
+        if f.ret != Type::Void {
+            self.push_error(f.ret_span, "drop must return void");
+            valid = false;
+        }
+        if f.params.len() != 1 {
+            self.push_error(f.span, "drop must take exactly one parameter");
+            return;
+        }
+        let param = &f.params[0];
+        if param.convention != ParamConvention::Inout {
+            self.push_error(param.span, "drop parameter must be inout");
+            valid = false;
+        }
+        let type_name = match &param.ty {
+            Type::Named(name)
+                if self.structs.contains_key(name) || self.enums.contains_key(name) =>
+            {
+                Some(name.clone())
+            }
+            Type::Named(name) if !self.type_exists(name) => None,
+            _ => {
+                self.push_error(
+                    param.ty_span,
+                    "drop parameter type must be a struct or enum",
+                );
+                None
+            }
+        };
+        if let Some(name) = type_name {
+            if self.drops.contains_key(&name) {
+                self.push_error(f.span, format!("duplicate drop for type '{}'", name));
+                skip_functions[i] = true;
+            } else if valid {
+                self.drops.insert(name, ());
+            }
         }
     }
 
@@ -169,6 +257,40 @@ impl Checker {
                 }
             }
             _ => true,
+        }
+    }
+
+    fn is_copyable(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.is_copyable_inner(ty, &mut visiting)
+    }
+
+    fn is_copyable_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Int | Type::Bool | Type::String => true,
+            Type::Void => false,
+            Type::Named(name) => {
+                if self.drops.contains_key(name) {
+                    return false;
+                }
+                if self.structs.contains_key(name) {
+                    if let Some(s) = self.structs.get(name) {
+                        return s
+                            .fields
+                            .iter()
+                            .all(|f| self.is_copyable_inner(&f.ty, visiting));
+                    }
+                }
+                if let Some(e) = self.enums.get(name) {
+                    return e.variants.iter().all(|v| {
+                        v.fields
+                            .iter()
+                            .all(|f| self.is_copyable_inner(&f.ty, visiting))
+                    });
+                }
+                let _ = visiting;
+                false
+            }
         }
     }
 
@@ -285,11 +407,18 @@ impl Checker {
             if scope.contains_key(&p.name) {
                 self.push_error(p.name_span, format!("duplicate parameter '{}'", p.name));
             } else {
+                let kind = match p.convention {
+                    ParamConvention::ReadOnly => VarKind::ReadOnlyParam,
+                    ParamConvention::Inout => VarKind::InoutParam,
+                    ParamConvention::Take => VarKind::TakeParam,
+                };
+                let id = self.new_var_id();
                 scope.insert(
                     p.name.clone(),
                     VarInfo {
                         ty: p.ty.clone(),
-                        kind: VarKind::Param,
+                        kind,
+                        id,
                     },
                 );
             }
@@ -300,10 +429,17 @@ impl Checker {
         if !types_valid {
             return;
         }
-        let returns = self.check_stmts(&f.body.stmts, &mut scopes, f);
+        let mut state = MoveState::default();
+        let returns = self.check_stmts(&f.body.stmts, &mut scopes, f, &mut state);
         if f.ret != Type::Void && !returns {
             self.push_error(f.span, format!("missing return in function '{}'", f.name));
         }
+    }
+
+    fn new_var_id(&mut self) -> usize {
+        let id = self.next_var_id;
+        self.next_var_id += 1;
+        id
     }
 
     fn check_stmts(
@@ -311,10 +447,11 @@ impl Checker {
         stmts: &[Stmt],
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
+        state: &mut MoveState,
     ) -> bool {
         let mut returns = false;
         for stmt in stmts {
-            if self.check_stmt(stmt, scopes, f) {
+            if self.check_stmt(stmt, scopes, f, state) {
                 returns = true;
             }
         }
@@ -326,9 +463,10 @@ impl Checker {
         block: &Block,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
+        state: &mut MoveState,
     ) -> bool {
         scopes.push(HashMap::new());
-        let returns = self.check_stmts(&block.stmts, scopes, f);
+        let returns = self.check_stmts(&block.stmts, scopes, f, state);
         scopes.pop();
         returns
     }
@@ -342,6 +480,7 @@ impl Checker {
         stmt: &Stmt,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
+        state: &mut MoveState,
     ) -> bool {
         match stmt {
             Stmt::Let {
@@ -355,7 +494,7 @@ impl Checker {
             } => {
                 let valid = self.check_type_ref(ty, *ty_span, false);
                 if valid {
-                    let init_ty = self.check_expr(init, Some(ty), scopes);
+                    let init_ty = self.consume_owned(init, Some(ty), scopes, state);
                     if let Some(t) = init_ty {
                         if t != *ty {
                             self.push_error(*span, format!("cannot initialize {} with {}", ty, t));
@@ -371,11 +510,13 @@ impl Checker {
                     } else {
                         VarKind::Mutable
                     };
+                    let id = self.new_var_id();
                     scope.insert(
                         name.clone(),
                         VarInfo {
                             ty: ty.clone(),
                             kind,
+                            id,
                         },
                     );
                 }
@@ -390,56 +531,92 @@ impl Checker {
                 let target_ty = match &root_info {
                     Some(info) if target.fields.is_empty() => Some(info.ty.clone()),
                     Some(info) => self.resolve_field_path(&info.ty, &target.fields),
-                    None => None,
-                };
-                let value_ty = self.check_expr(value, target_ty.as_ref(), scopes);
-                match root_info {
                     None => {
                         self.push_error(*span, format!("undefined variable '{}'", target.root));
+                        None
                     }
+                };
+                let allowed = match &root_info {
+                    None => false,
                     Some(info) => match info.kind {
-                        VarKind::Const => self.push_error(
-                            *span,
-                            format!("cannot assign to const variable '{}'", target.root),
-                        ),
-                        VarKind::Param => self.push_error(
-                            *span,
-                            format!("cannot assign to read-only parameter '{}'", target.root),
-                        ),
-                        VarKind::Mutable => {
-                            if let (Some(t), Some(expected)) = (value_ty, target_ty) {
-                                if t != expected {
-                                    self.push_error(
-                                        *span,
-                                        format!("cannot assign {} to {}", t, expected),
-                                    );
-                                }
-                            }
+                        VarKind::Const => {
+                            self.push_error(
+                                *span,
+                                format!("cannot assign to const variable '{}'", target.root),
+                            );
+                            false
                         }
+                        VarKind::ReadOnlyParam => {
+                            self.push_error(
+                                *span,
+                                format!("cannot assign to read-only parameter '{}'", target.root),
+                            );
+                            false
+                        }
+                        VarKind::ReadOnlyBinding => {
+                            self.push_error(
+                                *span,
+                                format!("cannot assign to read-only binding '{}'", target.root),
+                            );
+                            false
+                        }
+                        VarKind::Mutable | VarKind::InoutParam | VarKind::TakeParam => true,
                     },
+                };
+                if allowed {
+                    if let Some(info) = &root_info {
+                        if !target.fields.is_empty() {
+                            let key = PlaceKey {
+                                var: info.id,
+                                root: target.root.clone(),
+                                path: target.fields.iter().map(|f| f.name.clone()).collect(),
+                            };
+                            self.check_assign_ancestors(&key, *span, state);
+                        }
+                    }
+                }
+                let value_ty = self.consume_owned(value, target_ty.as_ref(), scopes, state);
+                if let (Some(info), Some(t), Some(expected)) =
+                    (&root_info, value_ty, target_ty.as_ref())
+                {
+                    if allowed && t != *expected {
+                        self.push_error(*span, format!("cannot assign {} to {}", t, expected));
+                    }
+                    let key = PlaceKey {
+                        var: info.id,
+                        root: target.root.clone(),
+                        path: target.fields.iter().map(|f| f.name.clone()).collect(),
+                    };
+                    if allowed {
+                        self.reinit_place(&key, state);
+                    }
                 }
                 false
             }
             Stmt::Return { value, span } => {
                 match value {
                     Some(expr) => {
-                        let expected = if f.ret == Type::Void {
-                            None
-                        } else {
-                            Some(&f.ret)
-                        };
-                        let ty = self.check_expr(expr, expected, scopes);
-                        if let Some(t) = ty {
-                            if f.ret == Type::Void {
+                        if f.ret == Type::Void {
+                            if let Some(t) = self.check_expr(expr, None, scopes, state) {
                                 self.push_error(
                                     *span,
                                     format!("function '{}' returns void, found {}", f.name, t),
                                 );
-                            } else if t != f.ret {
-                                self.push_error(
-                                    *span,
-                                    format!("function '{}' returns {}, found {}", f.name, f.ret, t),
-                                );
+                            }
+                        } else {
+                            let expected = f.ret.clone();
+                            if let Some(t) =
+                                self.consume_owned(expr, Some(&expected), scopes, state)
+                            {
+                                if t != expected {
+                                    self.push_error(
+                                        *span,
+                                        format!(
+                                            "function '{}' returns {}, found {}",
+                                            f.name, expected, t
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -454,9 +631,10 @@ impl Checker {
                 }
                 true
             }
-            Stmt::If(ifstmt) => self.check_if(ifstmt, scopes, f),
+            Stmt::If(ifstmt) => self.check_if(ifstmt, scopes, f, state),
             Stmt::While { cond, body, .. } => {
-                if let Some(t) = self.check_expr(cond, None, scopes) {
+                let mut cond_state = state.clone();
+                if let Some(t) = self.check_expr(cond, None, scopes, &mut cond_state) {
                     if t != Type::Bool {
                         self.push_error(
                             expr_span(cond),
@@ -464,23 +642,28 @@ impl Checker {
                         );
                     }
                 }
-                let _ = self.check_block(body, scopes, f);
+                let mut body_state = cond_state.clone();
+                let _ = self.check_block(body, scopes, f, &mut body_state);
+                *state = union_states(&cond_state, &body_state);
                 false
             }
             Stmt::Switch {
                 scrutinee,
                 arms,
                 span,
-            } => self.check_switch(scrutinee, arms, *span, scopes, f),
-            Stmt::Block(block) => self.check_block(block, scopes, f),
+            } => self.check_switch(scrutinee, arms, *span, scopes, f, state),
+            Stmt::Block(block) => self.check_block(block, scopes, f, state),
             Stmt::Expr(expr) => {
-                if !matches!(expr, Expr::Call { .. }) {
+                if !matches!(
+                    expr,
+                    Expr::Call { .. } | Expr::MethodCall { .. } | Expr::QualifiedCall { .. }
+                ) {
                     self.push_error(
                         expr_span(expr),
                         "only function calls can be used as statements",
                     );
                 } else {
-                    let _ = self.check_expr(expr, None, scopes);
+                    let _ = self.check_expr(expr, None, scopes, state);
                 }
                 false
             }
@@ -525,10 +708,11 @@ impl Checker {
         ifstmt: &IfStmt,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
+        state: &mut MoveState,
     ) -> bool {
-        let then_returns = match &ifstmt.cond {
+        match &ifstmt.cond {
             IfCond::Expr(cond) => {
-                if let Some(t) = self.check_expr(cond, None, scopes) {
+                if let Some(t) = self.check_expr(cond, None, scopes, state) {
                     if t != Type::Bool {
                         self.push_error(
                             expr_span(cond),
@@ -536,31 +720,98 @@ impl Checker {
                         );
                     }
                 }
-                self.check_block(&ifstmt.then_block, scopes, f)
+                let pre_state = state.clone();
+                let mut then_state = pre_state.clone();
+                let then_returns = self.check_block(&ifstmt.then_block, scopes, f, &mut then_state);
+                let mut else_state = pre_state.clone();
+                let else_returns = self.check_else(&ifstmt.else_branch, scopes, f, &mut else_state);
+                self.join_if(
+                    state,
+                    pre_state,
+                    then_state,
+                    then_returns,
+                    else_state,
+                    else_returns,
+                )
             }
             IfCond::Is {
                 expr,
                 pattern,
                 span,
             } => {
-                let scrutinee_ty = self.check_expr(expr, None, scopes);
+                let scrutinee_ty = self.check_expr(expr, None, scopes, state);
+                let scrutinee_place = self
+                    .place_of_expr(expr, None, scopes)
+                    .map(|(p, i)| (p, i.kind));
+                let pre_state = state.clone();
                 scopes.push(HashMap::new());
+                let mut then_state = pre_state.clone();
                 if matches!(&scrutinee_ty, Some(Type::Void)) {
                     self.push_error(*span, "cannot use pattern on void");
                 } else if let Some(ty) = &scrutinee_ty {
-                    let _ = self.check_pattern(pattern, ty, scopes, true);
+                    let _ = self.check_pattern(
+                        pattern,
+                        ty,
+                        scrutinee_place.as_ref(),
+                        expr_span(expr),
+                        scopes,
+                        true,
+                        &mut then_state,
+                    );
                 }
-                let returns = self.check_stmts(&ifstmt.then_block.stmts, scopes, f);
+                let then_returns =
+                    self.check_stmts(&ifstmt.then_block.stmts, scopes, f, &mut then_state);
                 scopes.pop();
-                returns
+                let mut else_state = pre_state.clone();
+                let else_returns = self.check_else(&ifstmt.else_branch, scopes, f, &mut else_state);
+                self.join_if(
+                    state,
+                    pre_state,
+                    then_state,
+                    then_returns,
+                    else_state,
+                    else_returns,
+                )
             }
-        };
-        let else_returns = match &ifstmt.else_branch {
-            Some(ElseBranch::Else(block)) => self.check_block(block, scopes, f),
-            Some(ElseBranch::ElseIf(inner)) => self.check_if(inner, scopes, f),
+        }
+    }
+
+    fn check_else(
+        &mut self,
+        else_branch: &Option<ElseBranch>,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        f: &Function,
+        state: &mut MoveState,
+    ) -> bool {
+        match else_branch {
+            Some(ElseBranch::Else(block)) => self.check_block(block, scopes, f, state),
+            Some(ElseBranch::ElseIf(inner)) => self.check_if(inner, scopes, f, state),
             None => false,
-        };
-        then_returns && else_returns
+        }
+    }
+
+    fn join_if(
+        &mut self,
+        state: &mut MoveState,
+        pre_state: MoveState,
+        then_state: MoveState,
+        then_returns: bool,
+        else_state: MoveState,
+        else_returns: bool,
+    ) -> bool {
+        if then_returns && else_returns {
+            *state = pre_state;
+            true
+        } else if then_returns {
+            *state = else_state;
+            false
+        } else if else_returns {
+            *state = then_state;
+            false
+        } else {
+            *state = union_states(&then_state, &else_state);
+            false
+        }
     }
 
     fn check_switch(
@@ -570,8 +821,12 @@ impl Checker {
         span: Span,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         f: &Function,
+        state: &mut MoveState,
     ) -> bool {
-        let scrutinee_ty = self.check_expr(scrutinee, None, scopes);
+        let scrutinee_ty = self.check_expr(scrutinee, None, scopes, state);
+        let scrutinee_place = self
+            .place_of_expr(scrutinee, None, scopes)
+            .map(|(p, i)| (p, i.kind));
         let is_void = matches!(scrutinee_ty, Some(Type::Void));
         if is_void {
             self.push_error(span, "cannot switch on void");
@@ -586,17 +841,20 @@ impl Checker {
         let mut seen_default = false;
         let mut covered: HashSet<String> = HashSet::new();
         let mut all_arms_return = true;
+        let pre_state = state.clone();
+        let mut continuing: Vec<MoveState> = Vec::new();
 
         for arm in arms {
+            let mut arm_state = pre_state.clone();
+            let arm_returns;
             if arm.is_default {
                 if seen_default {
                     self.push_error(arm.span, "duplicate default case");
                 }
                 seen_default = true;
                 scopes.push(HashMap::new());
-                let arm_returns = self.check_stmts(&arm.body, scopes, f);
+                arm_returns = self.check_stmts(&arm.body, scopes, f, &mut arm_state);
                 scopes.pop();
-                all_arms_return &= arm_returns;
             } else {
                 scopes.push(HashMap::new());
                 let alt_has_bindings =
@@ -615,15 +873,25 @@ impl Checker {
                         if matches!(ty, Type::Void) {
                             continue;
                         }
-                        if let Some(name) = self.check_pattern(pattern, ty, scopes, allow_bindings)
-                        {
+                        if let Some(name) = self.check_pattern(
+                            pattern,
+                            ty,
+                            scrutinee_place.as_ref(),
+                            expr_span(scrutinee),
+                            scopes,
+                            allow_bindings,
+                            &mut arm_state,
+                        ) {
                             covered.insert(name);
                         }
                     }
                 }
-                let arm_returns = self.check_stmts(&arm.body, scopes, f);
+                arm_returns = self.check_stmts(&arm.body, scopes, f, &mut arm_state);
                 scopes.pop();
-                all_arms_return &= arm_returns;
+            }
+            all_arms_return &= arm_returns;
+            if !arm_returns {
+                continuing.push(arm_state);
             }
         }
 
@@ -657,7 +925,15 @@ impl Checker {
             seen_default
         };
 
-        let _ = enum_scrutinee;
+        if continuing.is_empty() {
+            *state = pre_state;
+        } else {
+            let mut merged = MoveState::default();
+            for s in &continuing {
+                merged.moved.extend(s.moved.iter().cloned());
+            }
+            *state = merged;
+        }
         exhaustive && all_arms_return
     }
 
@@ -665,8 +941,11 @@ impl Checker {
         &mut self,
         pattern: &Pattern,
         scrutinee_ty: &Type,
+        scrutinee_place: Option<&(PlaceKey, VarKind)>,
+        scrutinee_span: Span,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         allow_bindings: bool,
+        state: &mut MoveState,
     ) -> Option<String> {
         let enum_scrutinee = match scrutinee_ty {
             Type::Named(name) => self
@@ -817,6 +1096,52 @@ impl Checker {
                         ),
                     );
                 }
+                let has_take = bindings.iter().any(|b| b.is_take);
+                if has_take && allow_bindings {
+                    if let Some((place, kind)) = scrutinee_place {
+                        let mut ok = true;
+                        match kind {
+                            VarKind::Const => {
+                                self.push_error(
+                                    scrutinee_span,
+                                    format!("cannot move out of const variable '{}'", place.root),
+                                );
+                                ok = false;
+                            }
+                            VarKind::ReadOnlyParam => {
+                                self.push_error(
+                                    scrutinee_span,
+                                    format!(
+                                        "cannot move out of read-only parameter '{}'",
+                                        place.root
+                                    ),
+                                );
+                                ok = false;
+                            }
+                            VarKind::InoutParam => {
+                                self.push_error(
+                                    scrutinee_span,
+                                    format!("cannot move out of inout parameter '{}'", place.root),
+                                );
+                                ok = false;
+                            }
+                            VarKind::ReadOnlyBinding => {
+                                self.push_error(
+                                    scrutinee_span,
+                                    format!(
+                                        "cannot move out of read-only binding '{}'",
+                                        place.root
+                                    ),
+                                );
+                                ok = false;
+                            }
+                            VarKind::Mutable | VarKind::TakeParam => {}
+                        }
+                        if ok {
+                            state.moved.insert(place.clone());
+                        }
+                    }
+                }
                 let mut seen = HashSet::new();
                 for (i, binding) in bindings.iter().enumerate() {
                     if !seen.insert(binding.name.clone()) {
@@ -828,11 +1153,18 @@ impl Checker {
                     }
                     if allow_bindings {
                         if let Some(field) = variant_decl.fields.get(i) {
+                            let kind = if binding.is_take || self.is_copyable(&field.ty) {
+                                VarKind::Mutable
+                            } else {
+                                VarKind::ReadOnlyBinding
+                            };
+                            let id = self.new_var_id();
                             scopes.last_mut().unwrap().insert(
                                 binding.name.clone(),
                                 VarInfo {
                                     ty: field.ty.clone(),
-                                    kind: VarKind::Mutable,
+                                    kind,
+                                    id,
                                 },
                             );
                         }
@@ -843,11 +1175,181 @@ impl Checker {
         }
     }
 
+    fn struct_field_type(&self, ty: &Type, field: &str) -> Option<Type> {
+        match ty {
+            Type::Named(name) => self.structs.get(name).and_then(|s| {
+                s.fields
+                    .iter()
+                    .find(|f| f.name == field)
+                    .map(|f| f.ty.clone())
+            }),
+            _ => None,
+        }
+    }
+
+    fn place_of_expr(
+        &self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        scopes: &[HashMap<String, VarInfo>],
+    ) -> Option<(PlaceKey, VarInfo)> {
+        match expr {
+            Expr::Ident(name, _) => {
+                if let Some(Type::Named(enum_name)) = expected {
+                    if let Some(info) = self.enums.get(enum_name) {
+                        if info.variants.iter().any(|v| v.name == *name) {
+                            return None;
+                        }
+                    }
+                }
+                let info = lookup_var(scopes, name)?;
+                Some((
+                    PlaceKey {
+                        var: info.id,
+                        root: name.clone(),
+                        path: Vec::new(),
+                    },
+                    info,
+                ))
+            }
+            Expr::Field { object, field, .. } => {
+                if let Expr::Ident(base, _) = object.as_ref() {
+                    if self.enums.contains_key(base) {
+                        return None;
+                    }
+                }
+                let (base_key, base_info) = self.place_of_expr(object, None, scopes)?;
+                let field_ty = self.struct_field_type(&base_info.ty, field)?;
+                let mut path = base_key.path.clone();
+                path.push(field.clone());
+                Some((
+                    PlaceKey {
+                        var: base_key.var,
+                        root: base_key.root,
+                        path,
+                    },
+                    VarInfo {
+                        ty: field_ty,
+                        kind: base_info.kind,
+                        id: base_info.id,
+                    },
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn check_place_available(&mut self, key: &PlaceKey, span: Span, state: &MoveState) -> bool {
+        for len in 0..=key.path.len() {
+            let mut prefix = key.clone();
+            prefix.path.truncate(len);
+            if state.moved.contains(&prefix) {
+                self.push_error(span, format!("use of moved value '{}'", prefix.display()));
+                return false;
+            }
+        }
+        let has_descendant = state.moved.iter().any(|m| {
+            m.var == key.var
+                && m.path.len() > key.path.len()
+                && m.path[..key.path.len()] == key.path[..]
+        });
+        if has_descendant {
+            self.push_error(span, format!("use of moved value '{}'", key.display()));
+            return false;
+        }
+        true
+    }
+
+    fn check_assign_ancestors(&mut self, key: &PlaceKey, span: Span, state: &MoveState) -> bool {
+        for len in 0..key.path.len() {
+            let mut prefix = key.clone();
+            prefix.path.truncate(len);
+            if state.moved.contains(&prefix) {
+                self.push_error(span, format!("use of moved value '{}'", prefix.display()));
+                return false;
+            }
+        }
+        true
+    }
+
+    fn move_place(
+        &mut self,
+        place: &PlaceKey,
+        kind: VarKind,
+        span: Span,
+        state: &mut MoveState,
+    ) -> bool {
+        match kind {
+            VarKind::Const => {
+                self.push_error(
+                    span,
+                    format!("cannot move out of const variable '{}'", place.root),
+                );
+                return false;
+            }
+            VarKind::ReadOnlyParam => {
+                self.push_error(
+                    span,
+                    format!("cannot move out of read-only parameter '{}'", place.root),
+                );
+                return false;
+            }
+            VarKind::InoutParam => {
+                self.push_error(
+                    span,
+                    format!("cannot move out of inout parameter '{}'", place.root),
+                );
+                return false;
+            }
+            VarKind::ReadOnlyBinding => {
+                self.push_error(
+                    span,
+                    format!("cannot move out of read-only binding '{}'", place.root),
+                );
+                return false;
+            }
+            VarKind::Mutable | VarKind::TakeParam => {}
+        }
+        state.moved.insert(place.clone());
+        true
+    }
+
+    fn reinit_place(&self, key: &PlaceKey, state: &mut MoveState) {
+        if key.path.is_empty() {
+            state.moved.retain(|m| m.var != key.var);
+        } else {
+            state.moved.retain(|m| {
+                !(m.var == key.var
+                    && m.path.len() >= key.path.len()
+                    && m.path[..key.path.len()] == key.path[..])
+            });
+        }
+    }
+
+    fn consume_owned(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        let ty = self.check_expr(expr, expected, scopes, state)?;
+        if let Some(expected_ty) = expected {
+            if !self.is_copyable(expected_ty) {
+                if let Some((place, info)) = self.place_of_expr(expr, expected, scopes) {
+                    self.move_place(&place, info.kind, expr_span(expr), state);
+                }
+            }
+        }
+        Some(ty)
+    }
+
     fn check_expr(
         &mut self,
         expr: &Expr,
         expected: Option<&Type>,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
     ) -> Option<Type> {
         match expr {
             Expr::Int(_, _) => Some(Type::Int),
@@ -877,7 +1379,15 @@ impl Checker {
                     }
                 }
                 match lookup_var(scopes, name) {
-                    Some(info) => Some(info.ty),
+                    Some(info) => {
+                        let key = PlaceKey {
+                            var: info.id,
+                            root: name.clone(),
+                            path: Vec::new(),
+                        };
+                        self.check_place_available(&key, *span, state);
+                        Some(info.ty)
+                    }
                     None => {
                         self.push_error(*span, format!("undefined variable '{}'", name));
                         None
@@ -885,7 +1395,7 @@ impl Checker {
                 }
             }
             Expr::Unary { op, expr, span } => {
-                let t = self.check_expr(expr, None, scopes)?;
+                let t = self.check_expr(expr, None, scopes, state)?;
                 match op {
                     UnaryOp::Neg => {
                         if t == Type::Int {
@@ -917,8 +1427,8 @@ impl Checker {
                 right,
                 span,
             } => {
-                let lt = self.check_expr(left, None, scopes);
-                let rt = self.check_expr(right, None, scopes);
+                let lt = self.check_expr(left, None, scopes, state);
+                let rt = self.check_expr(right, None, scopes, state);
                 let (Some(lt), Some(rt)) = (lt, rt) else {
                     return None;
                 };
@@ -1005,7 +1515,11 @@ impl Checker {
                         return None;
                     }
                 }
-                let obj_ty = self.check_expr(object, None, scopes)?;
+                if let Some((key, info)) = self.place_of_expr(expr, None, scopes) {
+                    self.check_place_available(&key, expr_span(expr), state);
+                    return Some(info.ty);
+                }
+                let obj_ty = self.check_expr(object, None, scopes, state)?;
                 match &obj_ty {
                     Type::Named(name) if self.structs.contains_key(name) => {
                         let field_ty = self.structs.get(name).and_then(|info| {
@@ -1053,6 +1567,7 @@ impl Checker {
                             args,
                             *span,
                             scopes,
+                            state,
                         );
                     } else {
                         self.push_error(
@@ -1060,7 +1575,7 @@ impl Checker {
                             format!("enum '{}' has no variant '{}'", type_name, variant),
                         );
                         for arg in args {
-                            let _ = self.check_expr(arg, None, scopes);
+                            let _ = self.check_expr(arg, None, scopes, state);
                         }
                         return None;
                     }
@@ -1070,13 +1585,24 @@ impl Checker {
                         format!("type '{}' is not an enum", type_name),
                     );
                     for arg in args {
-                        let _ = self.check_expr(arg, None, scopes);
+                        let _ = self.check_expr(arg, None, scopes, state);
                     }
                     return None;
+                } else if lookup_var(scopes, type_name).is_some() {
+                    let receiver = Expr::Ident(type_name.clone(), *type_name_span);
+                    return self.check_method_call(
+                        &receiver,
+                        variant,
+                        *variant_span,
+                        args,
+                        *span,
+                        scopes,
+                        state,
+                    );
                 } else {
                     self.push_error(*type_name_span, format!("unknown type '{}'", type_name));
                     for arg in args {
-                        let _ = self.check_expr(arg, None, scopes);
+                        let _ = self.check_expr(arg, None, scopes, state);
                     }
                     return None;
                 }
@@ -1112,12 +1638,12 @@ impl Checker {
                     match fields {
                         StructLiteralFields::Positional(values) => {
                             for value in values {
-                                let _ = self.check_expr(value, None, scopes);
+                                let _ = self.check_expr(value, None, scopes, state);
                             }
                         }
                         StructLiteralFields::Named(named) => {
                             for field in named {
-                                let _ = self.check_expr(&field.value, None, scopes);
+                                let _ = self.check_expr(&field.value, None, scopes, state);
                             }
                         }
                     }
@@ -1144,7 +1670,8 @@ impl Checker {
                         }
                         for (i, value) in values.iter().enumerate() {
                             if let Some(field) = decl_fields.get(i) {
-                                let actual = self.check_expr(value, Some(&field.ty), scopes);
+                                let actual =
+                                    self.consume_owned(value, Some(&field.ty), scopes, state);
                                 if let Some(actual) = actual {
                                     if self.is_known_type(&field.ty) && actual != field.ty {
                                         self.push_error(
@@ -1157,7 +1684,7 @@ impl Checker {
                                     }
                                 }
                             } else {
-                                let _ = self.check_expr(value, None, scopes);
+                                let _ = self.check_expr(value, None, scopes, state);
                             }
                         }
                         for field in decl_fields.iter().skip(values.len()) {
@@ -1185,7 +1712,7 @@ impl Checker {
                                             struct_name, field.name
                                         ),
                                     );
-                                    let _ = self.check_expr(&field.value, None, scopes);
+                                    let _ = self.check_expr(&field.value, None, scopes, state);
                                 }
                                 Some(decl) => {
                                     if !seen.insert(decl.name.clone()) {
@@ -1196,11 +1723,19 @@ impl Checker {
                                                 field.name
                                             ),
                                         );
-                                        let _ =
-                                            self.check_expr(&field.value, Some(&decl.ty), scopes);
+                                        let _ = self.consume_owned(
+                                            &field.value,
+                                            Some(&decl.ty),
+                                            scopes,
+                                            state,
+                                        );
                                     } else {
-                                        let actual =
-                                            self.check_expr(&field.value, Some(&decl.ty), scopes);
+                                        let actual = self.consume_owned(
+                                            &field.value,
+                                            Some(&decl.ty),
+                                            scopes,
+                                            state,
+                                        );
                                         if let Some(actual) = actual {
                                             if self.is_known_type(&decl.ty) && actual != decl.ty {
                                                 self.push_error(
@@ -1234,10 +1769,13 @@ impl Checker {
                 }
                 Some(Type::Named(struct_name))
             }
-            Expr::MethodCall { span, .. } => {
-                self.push_error(*span, "undefined function");
-                None
-            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                method_span,
+                args,
+                span,
+            } => self.check_method_call(receiver, method, *method_span, args, *span, scopes, state),
             Expr::Call { name, args, span } => {
                 if let Some(Type::Named(enum_name)) = expected {
                     if let Some(info) = self.enums.get(enum_name).cloned() {
@@ -1245,62 +1783,220 @@ impl Checker {
                             info.variants.iter().find(|v| v.name == *name).cloned()
                         {
                             return self.check_variant_args(
-                                &variant, name, enum_name, args, *span, scopes,
+                                &variant, name, enum_name, args, *span, scopes, state,
                             );
                         }
                     }
                 }
-                let (expected_params, ret) = if let Some(sig) = self.functions.get(name).cloned() {
-                    (sig.params, sig.ret)
-                } else if let Some(b) = builtins::lookup(name) {
-                    (b.params.to_vec(), b.ret)
-                } else {
-                    self.push_error(*span, format!("undefined function '{}'", name));
-                    for arg in args {
-                        let _ = self.check_expr(arg, None, scopes);
-                    }
-                    return None;
-                };
-                let mut arg_types = Vec::with_capacity(args.len());
-                for (i, arg) in args.iter().enumerate() {
-                    arg_types.push(self.check_expr(arg, expected_params.get(i), scopes));
+                if let Some(sig) = self.functions.get(name).cloned() {
+                    let arg_refs: Vec<&Expr> = args.iter().collect();
+                    return self.check_user_call(name, &sig, &arg_refs, *span, scopes, state);
                 }
-                if args.len() != expected_params.len() {
-                    self.push_error(
-                        *span,
-                        format!(
-                            "function '{}' expects {} arguments, got {}",
-                            name,
-                            expected_params.len(),
-                            args.len()
-                        ),
-                    );
-                } else {
-                    for (i, ((expected, actual), arg)) in expected_params
-                        .iter()
-                        .zip(arg_types.iter())
-                        .zip(args.iter())
-                        .enumerate()
-                    {
-                        if let Some(actual) = actual {
-                            if actual != expected {
-                                self.push_error(
-                                    expr_span(arg),
-                                    format!(
-                                        "argument {} of '{}' expects {}, found {}",
-                                        i + 1,
-                                        name,
-                                        expected,
-                                        actual
-                                    ),
-                                );
-                            }
-                        }
-                    }
+                if let Some(b) = builtins::lookup(name) {
+                    return self.check_builtin_call(name, &b, args, *span, scopes, state);
                 }
-                Some(ret)
+                self.push_error(*span, format!("undefined function '{}'", name));
+                for arg in args {
+                    let _ = self.check_expr(arg, None, scopes, state);
+                }
+                None
             }
         }
+    }
+
+    fn check_method_call(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        method_span: Span,
+        args: &[Expr],
+        span: Span,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        if let Some(sig) = self.functions.get(method).cloned() {
+            let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+            arg_refs.push(receiver);
+            arg_refs.extend(args.iter());
+            return self.check_user_call(method, &sig, &arg_refs, span, scopes, state);
+        }
+        if builtins::lookup(method).is_some() {
+            self.push_error(
+                method_span,
+                format!("builtin '{}' cannot be called with dot syntax", method),
+            );
+        } else {
+            self.push_error(method_span, format!("undefined function '{}'", method));
+        }
+        let _ = self.check_expr(receiver, None, scopes, state);
+        for arg in args {
+            let _ = self.check_expr(arg, None, scopes, state);
+        }
+        None
+    }
+
+    fn check_user_call(
+        &mut self,
+        name: &str,
+        sig: &FnSig,
+        args: &[&Expr],
+        span: Span,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        if args.len() != sig.params.len() {
+            for (i, arg) in args.iter().enumerate() {
+                let expected = sig.params.get(i).map(|p| &p.ty);
+                let _ = self.check_expr(arg, expected, scopes, state);
+            }
+            self.push_error(
+                span,
+                format!(
+                    "function '{}' expects {} arguments, got {}",
+                    name,
+                    sig.params.len(),
+                    args.len()
+                ),
+            );
+            return Some(sig.ret.clone());
+        }
+        let places: Vec<Option<(PlaceKey, VarInfo)>> = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| self.place_of_expr(arg, Some(&sig.params[i].ty), scopes))
+            .collect();
+        for i in 0..args.len() {
+            let Some((pi, _)) = &places[i] else {
+                continue;
+            };
+            for j in 0..i {
+                let Some((pj, _)) = &places[j] else {
+                    continue;
+                };
+                if pi.var == pj.var
+                    && (prefix_of(&pj.path, &pi.path) || prefix_of(&pi.path, &pj.path))
+                    && (sig.params[i].convention != ParamConvention::ReadOnly
+                        || sig.params[j].convention != ParamConvention::ReadOnly)
+                {
+                    let conflict_place = if sig.params[i].convention != ParamConvention::ReadOnly {
+                        pi
+                    } else {
+                        pj
+                    };
+                    self.push_error(
+                        expr_span(args[i]),
+                        format!(
+                            "conflicting arguments for place '{}' in call to '{}'",
+                            conflict_place.display(),
+                            name
+                        ),
+                    );
+                    break;
+                }
+            }
+        }
+        for i in 0..args.len() {
+            let expected = &sig.params[i].ty;
+            let convention = sig.params[i].convention;
+            let actual = self.check_expr(args[i], Some(expected), scopes, state);
+            if let Some(actual) = &actual {
+                if actual != expected {
+                    self.push_error(
+                        expr_span(args[i]),
+                        format!(
+                            "argument {} of '{}' expects {}, found {}",
+                            i + 1,
+                            name,
+                            expected,
+                            actual
+                        ),
+                    );
+                }
+            }
+            if convention == ParamConvention::Inout {
+                match &places[i] {
+                    None => {
+                        if actual.is_some() {
+                            self.push_error(
+                                expr_span(args[i]),
+                                format!(
+                                    "inout argument {} of '{}' must be a mutable place",
+                                    i + 1,
+                                    name
+                                ),
+                            );
+                        }
+                    }
+                    Some((place, info)) => match info.kind {
+                        VarKind::Const => self.push_error(
+                            expr_span(args[i]),
+                            format!("cannot pass const variable '{}' as inout", place.root),
+                        ),
+                        VarKind::ReadOnlyParam => self.push_error(
+                            expr_span(args[i]),
+                            format!("cannot pass read-only parameter '{}' as inout", place.root),
+                        ),
+                        VarKind::ReadOnlyBinding => self.push_error(
+                            expr_span(args[i]),
+                            format!("cannot pass read-only binding '{}' as inout", place.root),
+                        ),
+                        VarKind::Mutable | VarKind::InoutParam | VarKind::TakeParam => {}
+                    },
+                }
+            }
+        }
+        for (i, arg) in args.iter().enumerate() {
+            if sig.params[i].convention == ParamConvention::Take {
+                if let Some((place, info)) = &places[i] {
+                    self.move_place(place, info.kind, expr_span(arg), state);
+                }
+            }
+        }
+        Some(sig.ret.clone())
+    }
+
+    fn check_builtin_call(
+        &mut self,
+        name: &str,
+        sig: &builtins::BuiltinSig,
+        args: &[Expr],
+        span: Span,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        let mut arg_types = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            arg_types.push(self.check_expr(arg, sig.params.get(i), scopes, state));
+        }
+        if args.len() != sig.params.len() {
+            self.push_error(
+                span,
+                format!(
+                    "function '{}' expects {} arguments, got {}",
+                    name,
+                    sig.params.len(),
+                    args.len()
+                ),
+            );
+        } else {
+            for (i, (expected, actual)) in sig.params.iter().zip(arg_types.iter()).enumerate() {
+                if let Some(actual) = actual {
+                    if actual != expected {
+                        self.push_error(
+                            expr_span(&args[i]),
+                            format!(
+                                "argument {} of '{}' expects {}, found {}",
+                                i + 1,
+                                name,
+                                expected,
+                                actual
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        Some(sig.ret.clone())
     }
 
     fn check_variant_args(
@@ -1311,6 +2007,7 @@ impl Checker {
         args: &[Expr],
         call_span: Span,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
     ) -> Option<Type> {
         let expected_count = variant.fields.len();
         if args.len() != expected_count {
@@ -1325,12 +2022,12 @@ impl Checker {
                 ),
             );
             for arg in args {
-                let _ = self.check_expr(arg, None, scopes);
+                let _ = self.check_expr(arg, None, scopes, state);
             }
         } else {
             for (i, arg) in args.iter().enumerate() {
                 let field = &variant.fields[i];
-                let actual = self.check_expr(arg, Some(&field.ty), scopes);
+                let actual = self.consume_owned(arg, Some(&field.ty), scopes, state);
                 if let Some(actual) = actual {
                     if self.is_known_type(&field.ty) && actual != field.ty {
                         self.push_error(
@@ -1356,6 +2053,16 @@ fn lookup_var(scopes: &[HashMap<String, VarInfo>], name: &str) -> Option<VarInfo
         .iter()
         .rev()
         .find_map(|scope| scope.get(name).cloned())
+}
+
+fn prefix_of(prefix: &[String], path: &[String]) -> bool {
+    prefix.len() <= path.len() && path[..prefix.len()] == *prefix
+}
+
+fn union_states(a: &MoveState, b: &MoveState) -> MoveState {
+    let mut moved = a.moved.clone();
+    moved.extend(b.moved.iter().cloned());
+    MoveState { moved }
 }
 
 fn pattern_has_bindings(pattern: &Pattern) -> bool {
@@ -2092,6 +2799,262 @@ mod tests {
         assert_eq!(
             diag_positions(src),
             vec![(1, 38, "cannot apply '+' to int and bool".to_string())]
+        );
+    }
+
+    #[test]
+    fn validates_drop_declarations() {
+        ok("struct A { int x; } void drop(inout A a) { print_int(a.x); } int f() { A a = { 1 }; return a.x; }");
+        ok("struct A { int x; } struct B { int y; } void drop(inout A a) { a.x = 1; } void drop(inout B b) { b.y = 2; }");
+        assert_eq!(
+            errs("struct A { int x; } void drop(A a) {}"),
+            vec!["drop parameter must be inout"]
+        );
+        assert_eq!(
+            errs("struct A { int x; } int drop(inout A a) { return 0; }"),
+            vec!["drop must return void"]
+        );
+        assert_eq!(
+            errs("struct A { int x; } void drop(inout A a, int b) {}"),
+            vec!["drop must take exactly one parameter"]
+        );
+        assert_eq!(
+            errs("void drop(inout int x) {}"),
+            vec!["drop parameter type must be a struct or enum"]
+        );
+        assert_eq!(
+            errs("struct A { int x; } void drop(inout A a) {} void drop(inout A b) {}"),
+            vec!["duplicate drop for type 'A'"]
+        );
+        assert_eq!(
+            errs("struct A { int x; } void drop(inout A a) {} int f() { A a = { 1 }; drop(a); return 0; }"),
+            vec!["undefined function 'drop'"]
+        );
+        assert_eq!(
+            errs("enum E { A } void drop(inout E e) {}"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn checks_parameter_conventions() {
+        ok("struct P { int x; } void scale(inout P p, int k) { p.x = p.x * k; } int f() { P p = { 2 }; scale(p, 3); return p.x; }");
+        ok("void inc(inout int x) { x = x + 1; } void twice(inout int x) { inc(x); inc(x); }");
+        ok("struct P { int x; } void consume(take P p) { p.x = 5; } int f() { consume(P { 1 }); return 0; }");
+        ok("struct P { int x; } void read(P p) { int x = p.x; print_int(x); } int f() { P p = { 1 }; read(P { 1 }); read(p); return 0; }");
+        ok("struct Point { int x; } struct I { Point p; } void bump(inout int x) { x = x + 1; } int f() { I o = { { 1 } }; bump(o.p.x); return o.p.x; }");
+        assert_eq!(
+            errs("void g(inout int x) {} int f() { g(1); return 0; }"),
+            vec!["inout argument 1 of 'g' must be a mutable place"]
+        );
+        assert_eq!(
+            errs("struct P { int x; } void scale(inout P p, int k) { p.x = p.x * k; } int f() { scale(P { 2 }, 3); return 0; }"),
+            vec!["inout argument 1 of 'scale' must be a mutable place"]
+        );
+        assert_eq!(
+            errs("struct P { int x; } void scale(inout P p) { p.x = 2; } int f() { const P p = { 1 }; scale(p); return 0; }"),
+            vec!["cannot pass const variable 'p' as inout"]
+        );
+        assert_eq!(
+            errs("struct P { int x; } void scale(inout P p) { p.x = 2; } void read(P p) { scale(p); }"),
+            vec!["cannot pass read-only parameter 'p' as inout"]
+        );
+    }
+
+    #[test]
+    fn checks_call_site_aliasing() {
+        ok("void r(int a, int b) {} int f() { int x = 1; r(x, x); return 0; }");
+        ok("struct P { int x; int y; } void g(inout int a, inout int b, int c) {} int f() { P p = { 1, 2 }; g(p.x, p.y, 3); return 0; }");
+        assert_eq!(
+            errs("void g(inout int a, inout int b) {} int f() { int x = 1; g(x, x); return 0; }"),
+            vec!["conflicting arguments for place 'x' in call to 'g'"]
+        );
+        assert_eq!(
+            errs("void h(inout int a, int b) {} int f() { int x = 1; h(x, x); return 0; }"),
+            vec!["conflicting arguments for place 'x' in call to 'h'"]
+        );
+        assert_eq!(
+            errs("void t(take int a, inout int b) {} int f() { int x = 1; t(x, x); return 0; }"),
+            vec!["conflicting arguments for place 'x' in call to 't'"]
+        );
+        assert_eq!(
+            errs("struct P { int x; int y; } void g(inout int a, inout int b) {} int f() { P p = { 1, 2 }; g(p.x, p.x); return 0; }"),
+            vec!["conflicting arguments for place 'p.x' in call to 'g'"]
+        );
+        assert_eq!(
+            errs("struct P { int x; int y; } void g(inout P p, int x) {} int f() { P p = { 1, 2 }; g(p, p.x); return 0; }"),
+            vec!["conflicting arguments for place 'p' in call to 'g'"]
+        );
+        assert_eq!(
+            errs("struct P { int x; } void inc(inout P p, int y) { p.x = y; } int f() { P p = { 1 }; p.inc(p.x); return 0; }"),
+            vec!["conflicting arguments for place 'p' in call to 'inc'"]
+        );
+    }
+
+    #[test]
+    fn resolves_dot_calls_and_ufcs_rules() {
+        ok("struct P { int x; } int get(P p) { return p.x; } void inc(inout P p) { p.x = p.x + 1; } P make() { return { 4 }; } int f() { P p = { 1 }; p.inc(); print_int(p.get()); print_int(P { 3 }.get()); return make().get(); }");
+        ok("struct P { int x; } int get(P p) { return p.x; } void inc(inout P p) { p.x = p.x + 1; } struct I { P p; } int f() { I i = { { 1 } }; i.p.inc(); return i.p.get(); }");
+        ok("struct P { int len; } int len(P p) { return p.len; } int f() { P p = { 2 }; return p.len + p.len(); }");
+        assert_eq!(
+            errs("struct P { int x; } int f() { P p = { 1 }; p.nope(); return 0; }"),
+            vec!["undefined function 'nope'"]
+        );
+        assert_eq!(
+            errs("int f() { \"x\".print_string(); return 0; }"),
+            vec!["builtin 'print_string' cannot be called with dot syntax"]
+        );
+        assert_eq!(
+            errs("struct P { int x; } int len(P p) { return p.x; } int f() { int n = 1; return n.len(); }"),
+            vec!["argument 1 of 'len' expects P, found int"]
+        );
+        assert_eq!(
+            errs("int f() { 1.nope(); return 0; }"),
+            vec!["undefined function 'nope'"]
+        );
+    }
+
+    #[test]
+    fn checks_moves_and_use_after_move() {
+        ok("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} int g() { F f = { 1 }; consume(f); f = F { 2 }; return f.x; }");
+        ok("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} struct B { F f; int tag; } int g() { B b = { { 1 }, 2 }; consume(b.f); print_int(b.tag); return b.tag; }");
+        ok("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} struct B { F f; int tag; } int g() { B b = { { 1 }, 2 }; consume(b.f); b.f = F { 3 }; return b.tag; }");
+        ok("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} struct B { F f; int tag; } int g() { B b = { { 1 }, 2 }; consume(b.f); b = B { { 4 }, 5 }; return b.tag; }");
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} int g() { F f = { 1 }; consume(f); return f.x; }"),
+            vec!["use of moved value 'f'"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} struct B { F f; int tag; } int g() { B b = { { 1 }, 2 }; consume(b.f); return b.f.x; }"),
+            vec!["use of moved value 'b.f'"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} struct B { F f; int tag; } void h(B b) {} int g() { B b = { { 1 }, 2 }; consume(b.f); h(b); return 0; }"),
+            vec!["use of moved value 'b'"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} int g() { const F f = { 1 }; consume(f); return 0; }"),
+            vec!["cannot move out of const variable 'f'"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} void read(F f) { consume(f); }"),
+            vec!["cannot move out of read-only parameter 'f'"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} void mod(inout F f) { consume(f); }"),
+            vec!["cannot move out of inout parameter 'f'"]
+        );
+        ok("struct F { int x; } void drop(inout F f) {} F pass(take F f) { return f; }");
+        assert_eq!(
+            errs("void take_arg(take int x) {} int g() { int x = 1; take_arg(x); return x; }"),
+            vec!["use of moved value 'x'"]
+        );
+        ok("void take_arg(take int x) {} int g() { int x = 1; take_arg(x); x = 2; return x; }");
+    }
+
+    #[test]
+    fn checks_copyable_boundaries_and_pattern_moves() {
+        ok("struct P { int x; } int g() { P p = { 1 }; P q = p; p.x = 2; return q.x; }");
+        ok("struct P { int x; } void read(P p) { P q = p; } int g() { P p = { 1 }; read(p); print_int(p.x); return 0; }");
+        ok("enum E { A(int v) } int g(E e) { switch e { case A(v): print_int(v); } return 0; }");
+        ok("struct F { int x; } void drop(inout F f) {} enum E { Some(F f), None } int g() { E e = Some(F { 1 }); switch e { case Some(f): print_int(f.x); return 0; case None: return 0; } }");
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} enum E { Some(F f), None } int g() { E e = Some(F { 1 }); switch e { case Some(f): f.x = 2; return 0; case None: return 0; } }"),
+            vec!["cannot assign to read-only binding 'f'"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} void consume(take F f) {} enum E { Some(F f), None } int g() { E e = Some(F { 1 }); switch e { case Some(f): consume(f); return 0; case None: return 0; } }"),
+            vec!["cannot move out of read-only binding 'f'"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} void bump(inout F f) {} enum E { Some(F f), None } int g() { E e = Some(F { 1 }); switch e { case Some(f): bump(f); return 0; case None: return 0; } }"),
+            vec!["cannot pass read-only binding 'f' as inout"]
+        );
+        ok("struct F { int x; } void drop(inout F f) {} enum E { Some(F f), None } int g() { E e = Some(F { 1 }); switch e { case Some(take f): print_int(f.x); case None: return 0; } return 0; }");
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} enum E { Some(F f), None } void take_again(take E e) {} int g() { E e = Some(F { 1 }); switch e { case Some(take f): take_again(e); case None: return 0; } return 0; }"),
+            vec!["use of moved value 'e'"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} enum E { Some(F f), None } int g() { E e = Some(F { 1 }); switch e { case Some(take f): print_int(f.x); case None: return 0; } return 0; }"),
+            Vec::<String>::new()
+        );
+        ok("struct F { int x; } void drop(inout F f) {} enum E { Some(F f), None } int g() { E e = Some(F { 1 }); if e is Some(take f) { print_int(f.x); } else { if e is None { return 1; } return 0; } return 0; }");
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} enum E { Some(F f), None } void use_e(E e) {} int g() { E e = Some(F { 1 }); if e is Some(take f) { print_int(f.x); } else { return 0; } use_e(e); return 0; }"),
+            vec!["use of moved value 'e'"]
+        );
+        ok("struct F { int x; } void drop(inout F f) {} enum E { Some(F f), None } int g(take E e) { if e is Some(take f) { return f.x; } else if e is None { return 0; } return 1; }");
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} enum E { Some(F f), None } void take_arg(take E e) {} int g() { const E e = None; take_arg(e); return 0; }"),
+            vec!["cannot move out of const variable 'e'"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} enum E { Some(F f), None } int g() { if E.Some(F { 1 }) is Some(take f) { return f.x; } return 0; }"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            errs("enum E { Some(int v) } int g() { E e = Some(1); if e is Some(take v) { print_int(v); } return 0; }"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            errs("enum E { Some(int v), None } int g() { E e = Some(1); if e is Some(take v) { print_int(v); } switch e { case Some(v): return 1; case None: return 0; } return 0; }"),
+            vec!["use of moved value 'e'"]
+        );
+        ok("enum E { Some(int v) } int g() { E e = Some(1); if e is Some(take v) { return v; } return 0; }");
+    }
+
+    #[test]
+    fn checks_maybe_moved_across_control_flow() {
+        let pre = "struct F { int x; } void drop(inout F f) {} void consume(take F f) {} ";
+        assert_eq!(
+            errs(&format!(
+                "{}int g(bool c) {{ F f = {{ 1 }}; if (c) {{ consume(f); }} return f.x; }}",
+                pre
+            )),
+            vec!["use of moved value 'f'"]
+        );
+        assert_eq!(
+            errs(&format!("{}int g(bool c) {{ F f = {{ 1 }}; if (c) {{ consume(f); }} else {{ f = F {{ 2 }}; }} return f.x; }}", pre)),
+            vec!["use of moved value 'f'"]
+        );
+        ok(&format!("{}int g(bool c) {{ F f = {{ 1 }}; if (c) {{ consume(f); f = F {{ 2 }}; }} else {{ consume(f); f = F {{ 3 }}; }} return f.x; }}", pre));
+        ok(&format!(
+            "{}int g(bool c) {{ F f = {{ 1 }}; if (c) {{ consume(f); return 0; }} return f.x; }}",
+            pre
+        ));
+        assert_eq!(
+            errs(&format!(
+                "{}int g(bool c) {{ F f = {{ 1 }}; while (c) {{ consume(f); }} return f.x; }}",
+                pre
+            )),
+            vec!["use of moved value 'f'"]
+        );
+        ok(&format!(
+            "{}int g(bool c) {{ F f = {{ 1 }}; while (c) {{ f = F {{ 2 }}; }} return f.x; }}",
+            pre
+        ));
+        assert_eq!(
+            errs(&format!("{}bool pred(take F f) {{ return true; }} int g() {{ F f = {{ 1 }}; while (pred(f)) {{ return 0; }} return f.x; }}", pre)),
+            vec!["use of moved value 'f'"]
+        );
+    }
+
+    #[test]
+    fn m2_diagnostics_report_exact_spans() {
+        let src = "// αβγ\r\nstruct F {\r\n    int x;\r\n}\r\nvoid drop(inout F f) {}\r\nvoid consume(take F f) {}\r\nint main() {\r\n    F f = { 1 };\r\n    consume(f);\r\n    return f.x;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(10, 12, "use of moved value 'f'".to_string())]
+        );
+        let src = "void g(inout int a, inout int b) {}\r\nint main() {\r\n    int x = 1;\r\n    g(x, x);\r\n    return 0;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                4,
+                10,
+                "conflicting arguments for place 'x' in call to 'g'".to_string()
+            )]
         );
     }
 }
