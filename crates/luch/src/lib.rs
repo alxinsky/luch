@@ -6,6 +6,7 @@ pub mod diag;
 pub mod interp;
 pub mod lexer;
 pub mod parser;
+pub mod prelude;
 pub mod span;
 
 use ast::Program;

@@ -19,6 +19,7 @@ pub enum TokenKind {
     KwVoid,
     KwStruct,
     KwEnum,
+    KwInterface,
     KwSwitch,
     KwCase,
     KwDefault,
@@ -264,6 +265,7 @@ impl<'a> Lexer<'a> {
             "void" => TokenKind::KwVoid,
             "struct" => TokenKind::KwStruct,
             "enum" => TokenKind::KwEnum,
+            "interface" => TokenKind::KwInterface,
             "switch" => TokenKind::KwSwitch,
             "case" => TokenKind::KwCase,
             "default" => TokenKind::KwDefault,
@@ -566,6 +568,14 @@ mod tests {
         assert_eq!(
             kinds("inout take"),
             vec![TokenKind::KwInout, TokenKind::KwTake, TokenKind::Eof]
+        );
+    }
+
+    #[test]
+    fn lexes_m3_interface_keyword() {
+        assert_eq!(
+            kinds("interface"),
+            vec![TokenKind::KwInterface, TokenKind::Eof]
         );
     }
 

@@ -9,6 +9,9 @@ pub enum Type {
     String,
     Void,
     Named(String),
+    Generic { name: String, args: Vec<Type> },
+    SelfType,
+    Infer(u32),
 }
 
 impl fmt::Display for Type {
@@ -19,6 +22,18 @@ impl fmt::Display for Type {
             Type::String => write!(f, "string"),
             Type::Void => write!(f, "void"),
             Type::Named(name) => write!(f, "{}", name),
+            Type::Generic { name, args } => {
+                write!(f, "{}<", name)?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", arg)?;
+                }
+                write!(f, ">")
+            }
+            Type::SelfType => write!(f, "Self"),
+            Type::Infer(n) => write!(f, "_{}", n),
         }
     }
 }
@@ -27,6 +42,39 @@ impl fmt::Display for Type {
 pub struct Program {
     pub types: Vec<TypeDecl>,
     pub functions: Vec<Function>,
+    pub interfaces: Vec<InterfaceDecl>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeParamDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub bounds: Vec<TypeParamBound>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeParamBound {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InterfaceDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub methods: Vec<InterfaceMethod>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InterfaceMethod {
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<Param>,
+    pub ret: Type,
+    pub ret_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +87,7 @@ pub enum TypeDecl {
 pub struct StructDecl {
     pub name: String,
     pub name_span: Span,
+    pub type_params: Vec<TypeParamDecl>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
@@ -47,6 +96,7 @@ pub struct StructDecl {
 pub struct EnumDecl {
     pub name: String,
     pub name_span: Span,
+    pub type_params: Vec<TypeParamDecl>,
     pub variants: Vec<VariantDecl>,
     pub span: Span,
 }
@@ -72,6 +122,7 @@ pub struct VariantDecl {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub name: String,
+    pub type_params: Vec<TypeParamDecl>,
     pub params: Vec<Param>,
     pub ret: Type,
     pub ret_span: Span,

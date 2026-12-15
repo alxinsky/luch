@@ -269,6 +269,7 @@ impl Checker {
         match ty {
             Type::Int | Type::Bool | Type::String => true,
             Type::Void => false,
+            Type::Generic { .. } | Type::SelfType | Type::Infer(_) => false,
             Type::Named(name) => {
                 if self.drops.contains_key(name) {
                     return false;
