@@ -10,11 +10,15 @@ pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     let mut checker = Checker {
         structs: HashMap::new(),
         enums: HashMap::new(),
+        interfaces: HashMap::new(),
         type_order: Vec::new(),
         functions: HashMap::new(),
         drops: HashMap::new(),
         errors: Vec::new(),
         next_var_id: 0,
+        next_infer: 0,
+        type_env: TypeEnv::default(),
+        infer_subst: HashMap::new(),
     };
     checker.check_program(program);
     if checker.errors.is_empty() {
@@ -32,8 +36,19 @@ struct ParamSig {
 
 #[derive(Clone)]
 struct FnSig {
+    type_params: Vec<TypeParamDecl>,
     params: Vec<ParamSig>,
     ret: Type,
+}
+
+#[derive(Clone)]
+struct TypeParamInfo {
+    bounds: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct TypeEnv {
+    params: HashMap<String, TypeParamInfo>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,23 +94,40 @@ struct MoveState {
 #[derive(Clone)]
 struct StructInfo {
     name_span: Span,
+    type_params: Vec<TypeParamDecl>,
     fields: Vec<FieldDecl>,
 }
 
 #[derive(Clone)]
 struct EnumInfo {
     name_span: Span,
+    type_params: Vec<TypeParamDecl>,
     variants: Vec<VariantDecl>,
+}
+
+#[derive(Clone)]
+struct InterfaceInfo {
+    methods: Vec<InterfaceMethod>,
+}
+
+#[derive(Clone, Debug)]
+enum SatisfyFailure {
+    MissingFunction(String),
+    WrongSignature(String),
 }
 
 struct Checker {
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
+    interfaces: HashMap<String, InterfaceInfo>,
     type_order: Vec<String>,
     functions: HashMap<String, FnSig>,
     drops: HashMap<String, ()>,
     errors: Vec<Diagnostic>,
     next_var_id: usize,
+    next_infer: u32,
+    type_env: TypeEnv,
+    infer_subst: HashMap<u32, Type>,
 }
 
 impl Checker {
@@ -121,6 +153,7 @@ impl Checker {
                         name.clone(),
                         StructInfo {
                             name_span,
+                            type_params: s.type_params.clone(),
                             fields: s.fields.clone(),
                         },
                     );
@@ -130,11 +163,38 @@ impl Checker {
                         name.clone(),
                         EnumInfo {
                             name_span,
+                            type_params: e.type_params.clone(),
                             variants: e.variants.clone(),
                         },
                     );
                 }
             }
+        }
+
+        let mut duplicate_interfaces = vec![false; program.interfaces.len()];
+        for (i, decl) in program.interfaces.iter().enumerate() {
+            if decl.name == "Copyable" {
+                self.errors.push(Diagnostic::new(
+                    decl.name_span,
+                    "interface 'Copyable' is a built-in marker and cannot be declared",
+                ));
+                duplicate_interfaces[i] = true;
+                continue;
+            }
+            if self.interfaces.contains_key(&decl.name) {
+                self.errors.push(Diagnostic::new(
+                    decl.name_span,
+                    format!("duplicate interface '{}'", decl.name),
+                ));
+                duplicate_interfaces[i] = true;
+                continue;
+            }
+            self.interfaces.insert(
+                decl.name.clone(),
+                InterfaceInfo {
+                    methods: decl.methods.clone(),
+                },
+            );
         }
 
         let mut skip_functions = vec![false; program.functions.len()];
@@ -154,6 +214,7 @@ impl Checker {
             self.functions.insert(
                 f.name.clone(),
                 FnSig {
+                    type_params: f.type_params.clone(),
                     params: f
                         .params
                         .iter()
@@ -172,9 +233,27 @@ impl Checker {
                 continue;
             }
             match decl {
-                TypeDecl::Struct(s) => self.validate_struct(s),
-                TypeDecl::Enum(e) => self.validate_enum(e),
+                TypeDecl::Struct(s) => {
+                    let saved = std::mem::take(&mut self.type_env);
+                    self.type_env = self.build_type_env(&s.type_params);
+                    self.validate_struct(s);
+                    self.type_env = saved;
+                }
+                TypeDecl::Enum(e) => {
+                    let saved = std::mem::take(&mut self.type_env);
+                    self.type_env = self.build_type_env(&e.type_params);
+                    self.validate_enum(e);
+                    self.type_env = saved;
+                }
             }
+        }
+        for (i, decl) in program.interfaces.iter().enumerate() {
+            if duplicate_interfaces[i] {
+                continue;
+            }
+            let saved = std::mem::take(&mut self.type_env);
+            self.validate_interface(decl);
+            self.type_env = saved;
         }
         self.check_type_cycles();
 
@@ -186,7 +265,87 @@ impl Checker {
         }
     }
 
+    fn build_type_env(&mut self, params: &[TypeParamDecl]) -> TypeEnv {
+        let mut env = TypeEnv::default();
+        let mut seen_names = HashSet::new();
+        for p in params {
+            if !seen_names.insert(p.name.clone()) {
+                self.push_error(
+                    p.name_span,
+                    format!("duplicate type parameter '{}'", p.name),
+                );
+            }
+            let mut bounds = Vec::new();
+            let mut seen_bounds = HashSet::new();
+            for b in &p.bounds {
+                if b.name == "Copyable" {
+                    if !seen_bounds.insert(b.name.clone()) {
+                        self.push_error(
+                            b.span,
+                            format!(
+                                "duplicate constraint '{}' on type parameter '{}'",
+                                b.name, p.name
+                            ),
+                        );
+                    }
+                    bounds.push(b.name.clone());
+                    continue;
+                }
+                if !self.interfaces.contains_key(&b.name) {
+                    self.push_error(b.span, format!("unknown interface '{}'", b.name));
+                    continue;
+                }
+                if !seen_bounds.insert(b.name.clone()) {
+                    self.push_error(
+                        b.span,
+                        format!(
+                            "duplicate constraint '{}' on type parameter '{}'",
+                            b.name, p.name
+                        ),
+                    );
+                    continue;
+                }
+                bounds.push(b.name.clone());
+            }
+            env.params
+                .entry(p.name.clone())
+                .or_insert(TypeParamInfo { bounds });
+        }
+        env
+    }
+
+    fn validate_interface(&mut self, decl: &InterfaceDecl) {
+        let mut seen_methods = HashSet::new();
+        for method in &decl.methods {
+            if !seen_methods.insert(method.name.clone()) {
+                self.push_error(
+                    method.name_span,
+                    format!(
+                        "duplicate method '{}' in interface '{}'",
+                        method.name, decl.name
+                    ),
+                );
+            }
+            let mut seen_params = HashSet::new();
+            for param in &method.params {
+                if !seen_params.insert(param.name.clone()) {
+                    self.push_error(
+                        param.name_span,
+                        format!("duplicate parameter '{}'", param.name),
+                    );
+                }
+                self.check_type_ref_full(&param.ty, param.ty_span, false, true, false);
+            }
+            self.check_type_ref_full(&method.ret, method.ret_span, true, true, false);
+        }
+    }
+
     fn validate_drop_decl(&mut self, f: &Function, i: usize, skip_functions: &mut [bool]) {
+        if !f.type_params.is_empty() {
+            self.push_error(f.span, "drop cannot be generic");
+            skip_functions[i] = true;
+            return;
+        }
         let mut valid = true;
         if f.ret != Type::Void {
             self.push_error(f.ret_span, "drop must return void");
@@ -208,6 +367,14 @@ impl Checker {
                 Some(name.clone())
             }
             Type::Named(name) if !self.type_exists(name) => None,
+            Type::Generic { .. } => {
+                self.push_error(
+                    param.ty_span,
+                    "drop parameter type must be a non-generic struct or enum",
+                );
+                skip_functions[i] = true;
+                None
+            }
             _ => {
                 self.push_error(
                     param.ty_span,
@@ -217,7 +384,19 @@ impl Checker {
             }
         };
         if let Some(name) = type_name {
-            if self.drops.contains_key(&name) {
+            let is_generic = self
+                .structs
+                .get(&name)
+                .map(|s| !s.type_params.is_empty())
+                .or_else(|| self.enums.get(&name).map(|e| !e.type_params.is_empty()))
+                .unwrap_or(false);
+            if is_generic {
+                self.push_error(
+                    param.ty_span,
+                    "drop parameter type must be a non-generic struct or enum",
+                );
+                skip_functions[i] = true;
+            } else if self.drops.contains_key(&name) {
                 self.push_error(f.span, format!("duplicate drop for type '{}'", name));
                 skip_functions[i] = true;
             } else if valid {
@@ -230,15 +409,34 @@ impl Checker {
         self.structs.contains_key(name) || self.enums.contains_key(name)
     }
 
+    fn type_arity(&self, name: &str) -> Option<usize> {
+        self.structs
+            .get(name)
+            .map(|s| s.type_params.len())
+            .or_else(|| self.enums.get(name).map(|e| e.type_params.len()))
+    }
+
     fn is_known_type(&self, ty: &Type) -> bool {
         match ty {
-            Type::Named(name) => self.type_exists(name),
+            Type::Named(name) => self.type_exists(name) || self.type_env.params.contains_key(name),
+            Type::Generic { name, .. } => self.type_exists(name),
             Type::Void => false,
             _ => true,
         }
     }
 
     fn check_type_ref(&mut self, ty: &Type, span: Span, allow_void: bool) -> bool {
+        self.check_type_ref_full(ty, span, allow_void, false, false)
+    }
+
+    fn check_type_ref_full(
+        &mut self,
+        ty: &Type,
+        span: Span,
+        allow_void: bool,
+        allow_self: bool,
+        allow_inferred_generic: bool,
+    ) -> bool {
         match ty {
             Type::Void => {
                 if allow_void {
@@ -248,13 +446,80 @@ impl Checker {
                     false
                 }
             }
-            Type::Named(name) => {
-                if self.type_exists(name) {
+            Type::SelfType => {
+                if allow_self {
                     true
+                } else {
+                    self.push_error(span, "'Self' is only allowed inside an interface");
+                    false
+                }
+            }
+            Type::Infer(_) => true,
+            Type::Named(name) => {
+                if self.type_env.params.contains_key(name) {
+                    return true;
+                }
+                if let Some(arity) = self.type_arity(name) {
+                    if arity > 0 && !allow_inferred_generic {
+                        self.push_error(
+                            span,
+                            format!(
+                                "type '{}' expects {} type argument{}, got 0",
+                                name,
+                                arity,
+                                plural_arguments(arity)
+                            ),
+                        );
+                        false
+                    } else {
+                        true
+                    }
                 } else {
                     self.push_error(span, format!("unknown type '{}'", name));
                     false
                 }
+            }
+            Type::Generic { name, args } => {
+                if self.type_env.params.contains_key(name) {
+                    self.push_error(
+                        span,
+                        format!("type parameter '{}' cannot take type arguments", name),
+                    );
+                    return false;
+                }
+                let Some(arity) = self.type_arity(name) else {
+                    self.push_error(span, format!("unknown type '{}'", name));
+                    for arg in args {
+                        self.check_type_ref_full(arg, span, false, allow_self, false);
+                    }
+                    return false;
+                };
+                let mut valid = true;
+                if arity == 0 {
+                    self.push_error(span, format!("type '{}' takes no type arguments", name));
+                    valid = false;
+                } else if args.len() != arity {
+                    self.push_error(
+                        span,
+                        format!(
+                            "type '{}' expects {} type argument{}, got {}",
+                            name,
+                            arity,
+                            plural_arguments(arity),
+                            args.len()
+                        ),
+                    );
+                    valid = false;
+                }
+                for arg in args {
+                    if !self.check_type_ref_full(arg, span, false, allow_self, false) {
+                        valid = false;
+                    }
+                }
+                if valid && args.len() == arity && !allow_self {
+                    self.validate_type_arg_bounds(name, args, span);
+                }
+                valid
             }
             _ => true,
         }
@@ -268,37 +533,70 @@ impl Checker {
     fn is_copyable_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
         match ty {
             Type::Int | Type::Bool | Type::String => true,
-            Type::Void => false,
+            Type::Void | Type::SelfType | Type::Infer(_) => false,
+            Type::Generic { name, args } => self.is_copyable_named(name, args, visiting),
             Type::Named(name) => {
-                if self.drops.contains_key(name) {
-                    return false;
+                if let Some(info) = self.type_env.params.get(name) {
+                    return info.bounds.iter().any(|b| b == "Copyable");
                 }
-                if let Some(s) = self.structs.get(name) {
-                    if !visiting.insert(name.clone()) {
-                        return false;
-                    }
-                    let ok = s
-                        .fields
-                        .iter()
-                        .all(|f| self.is_copyable_inner(&f.ty, visiting));
-                    visiting.remove(name);
-                    return ok;
-                }
-                if let Some(e) = self.enums.get(name) {
-                    if !visiting.insert(name.clone()) {
-                        return false;
-                    }
-                    let ok = e.variants.iter().all(|v| {
-                        v.fields
-                            .iter()
-                            .all(|f| self.is_copyable_inner(&f.ty, visiting))
-                    });
-                    visiting.remove(name);
-                    return ok;
-                }
-                false
+                self.is_copyable_named(name, &[], visiting)
             }
         }
+    }
+
+    fn is_copyable_named(&self, name: &str, args: &[Type], visiting: &mut HashSet<String>) -> bool {
+        if self.drops.contains_key(name) {
+            return false;
+        }
+        let key = if args.is_empty() {
+            name.to_string()
+        } else {
+            format!(
+                "{}",
+                Type::Generic {
+                    name: name.to_string(),
+                    args: args.to_vec(),
+                }
+            )
+        };
+        if !visiting.insert(key.clone()) {
+            return false;
+        }
+        let result = if let Some(s) = self.structs.get(name) {
+            if s.type_params.len() != args.len() {
+                false
+            } else {
+                let map: HashMap<String, Type> = s
+                    .type_params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(p, a)| (p.name.clone(), a.clone()))
+                    .collect();
+                s.fields
+                    .iter()
+                    .all(|f| self.is_copyable_inner(&subst_type(&f.ty, &map), visiting))
+            }
+        } else if let Some(e) = self.enums.get(name) {
+            if e.type_params.len() != args.len() {
+                false
+            } else {
+                let map: HashMap<String, Type> = e
+                    .type_params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(p, a)| (p.name.clone(), a.clone()))
+                    .collect();
+                e.variants.iter().all(|v| {
+                    v.fields
+                        .iter()
+                        .all(|f| self.is_copyable_inner(&subst_type(&f.ty, &map), visiting))
+                })
+            }
+        } else {
+            false
+        };
+        visiting.remove(&key);
+        result
     }
 
     fn validate_struct(&mut self, s: &StructDecl) {
@@ -364,28 +662,139 @@ impl Checker {
         }
     }
 
-    fn direct_deps(&self, name: &str) -> Vec<String> {
-        let mut deps = Vec::new();
-        if let Some(s) = self.structs.get(name) {
-            for field in &s.fields {
-                if let Type::Named(target) = &field.ty {
-                    if self.type_exists(target) {
-                        deps.push(target.clone());
+    fn layout_relevant_params(&self) -> HashMap<String, HashSet<String>> {
+        let mut relevant: HashMap<String, HashSet<String>> = HashMap::new();
+        for name in &self.type_order {
+            relevant.insert(name.clone(), HashSet::new());
+        }
+        loop {
+            let mut changed = false;
+            for name in self.type_order.clone() {
+                let params: HashSet<String> = if let Some(s) = self.structs.get(&name) {
+                    s.type_params.iter().map(|p| p.name.clone()).collect()
+                } else if let Some(e) = self.enums.get(&name) {
+                    e.type_params.iter().map(|p| p.name.clone()).collect()
+                } else {
+                    continue;
+                };
+                if params.is_empty() {
+                    continue;
+                }
+                let mut used = HashSet::new();
+                if let Some(s) = self.structs.get(&name) {
+                    for field in &s.fields {
+                        self.collect_param_usage(&field.ty, &params, &relevant, &mut used);
+                    }
+                } else if let Some(e) = self.enums.get(&name) {
+                    for variant in &e.variants {
+                        for field in &variant.fields {
+                            self.collect_param_usage(&field.ty, &params, &relevant, &mut used);
+                        }
+                    }
+                }
+                let set = relevant.get_mut(&name).unwrap();
+                for p in used {
+                    if set.insert(p) {
+                        changed = true;
                     }
                 }
             }
-        } else if let Some(e) = self.enums.get(name) {
-            for variant in &e.variants {
-                for field in &variant.fields {
-                    if let Type::Named(target) = &field.ty {
-                        if self.type_exists(target) {
-                            deps.push(target.clone());
+            if !changed {
+                break;
+            }
+        }
+        relevant
+    }
+
+    fn collect_param_usage(
+        &self,
+        ty: &Type,
+        current_params: &HashSet<String>,
+        relevant: &HashMap<String, HashSet<String>>,
+        out: &mut HashSet<String>,
+    ) {
+        match ty {
+            Type::Named(name) => {
+                if current_params.contains(name) {
+                    out.insert(name.clone());
+                }
+            }
+            Type::Generic { name, args } => {
+                let target_params = self
+                    .structs
+                    .get(name)
+                    .map(|s| s.type_params.clone())
+                    .or_else(|| self.enums.get(name).map(|e| e.type_params.clone()));
+                if let Some(target_params) = target_params {
+                    let target_relevant = relevant.get(name);
+                    for (p, arg) in target_params.iter().zip(args.iter()) {
+                        if target_relevant.is_some_and(|set| set.contains(&p.name)) {
+                            self.collect_param_usage(arg, current_params, relevant, out);
                         }
                     }
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn direct_deps(&self, name: &str) -> Vec<String> {
+        let mut deps = Vec::new();
+        let mut skip = HashSet::new();
+        let relevant = self.layout_relevant_params();
+        if let Some(s) = self.structs.get(name) {
+            for p in &s.type_params {
+                skip.insert(p.name.clone());
+            }
+            for field in &s.fields {
+                self.collect_type_deps(&field.ty, &skip, &relevant, &mut deps);
+            }
+        } else if let Some(e) = self.enums.get(name) {
+            for p in &e.type_params {
+                skip.insert(p.name.clone());
+            }
+            for variant in &e.variants {
+                for field in &variant.fields {
+                    self.collect_type_deps(&field.ty, &skip, &relevant, &mut deps);
+                }
+            }
         }
         deps
+    }
+
+    fn collect_type_deps(
+        &self,
+        ty: &Type,
+        skip: &HashSet<String>,
+        relevant: &HashMap<String, HashSet<String>>,
+        deps: &mut Vec<String>,
+    ) {
+        match ty {
+            Type::Named(target) => {
+                if !skip.contains(target) && self.type_exists(target) {
+                    deps.push(target.clone());
+                }
+            }
+            Type::Generic { name, args } => {
+                if !skip.contains(name) && self.type_exists(name) {
+                    deps.push(name.clone());
+                }
+                let target_params = self
+                    .structs
+                    .get(name)
+                    .map(|s| s.type_params.clone())
+                    .or_else(|| self.enums.get(name).map(|e| e.type_params.clone()));
+                if let Some(target_params) = target_params {
+                    let target_relevant = relevant.get(name);
+                    for (p, arg) in target_params.iter().zip(args.iter()) {
+                        if target_relevant.is_some_and(|set| set.contains(&p.name)) {
+                            self.collect_type_deps(arg, skip, relevant, deps);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn reaches_self(&self, name: &str) -> bool {
@@ -404,6 +813,9 @@ impl Checker {
     }
 
     fn check_function(&mut self, f: &Function) {
+        let saved_env = std::mem::take(&mut self.type_env);
+        let saved_infer = std::mem::take(&mut self.infer_subst);
+        self.type_env = self.build_type_env(&f.type_params);
         let mut scopes: Vec<HashMap<String, VarInfo>> = vec![HashMap::new()];
         let mut types_valid = true;
         for p in &f.params {
@@ -433,20 +845,405 @@ impl Checker {
         if !self.check_type_ref(&f.ret, f.ret_span, true) {
             types_valid = false;
         }
-        if !types_valid {
-            return;
+        if types_valid {
+            let mut state = MoveState::default();
+            let returns = self.check_stmts(&f.body.stmts, &mut scopes, f, &mut state);
+            if f.ret != Type::Void && !returns {
+                self.push_error(f.span, format!("missing return in function '{}'", f.name));
+            }
         }
-        let mut state = MoveState::default();
-        let returns = self.check_stmts(&f.body.stmts, &mut scopes, f, &mut state);
-        if f.ret != Type::Void && !returns {
-            self.push_error(f.span, format!("missing return in function '{}'", f.name));
-        }
+        self.type_env = saved_env;
+        self.infer_subst = saved_infer;
     }
 
     fn new_var_id(&mut self) -> usize {
         let id = self.next_var_id;
         self.next_var_id += 1;
         id
+    }
+
+    fn fresh_infer(&mut self) -> Type {
+        let id = self.next_infer;
+        self.next_infer += 1;
+        Type::Infer(id)
+    }
+
+    fn resolve_infer(&self, ty: &Type) -> Type {
+        resolve_infer_with(ty, &self.infer_subst)
+    }
+
+    fn has_infer(&self, ty: &Type) -> bool {
+        has_infer_type(ty)
+    }
+
+    fn unify_types(&mut self, template: &Type, actual: &Type) -> bool {
+        unify_types_with(template, actual, &mut self.infer_subst)
+    }
+
+    fn satisfies_interface_silent(
+        &mut self,
+        ty: &Type,
+        interface: &str,
+        depth: usize,
+    ) -> Result<(), SatisfyFailure> {
+        let Some(info) = self.interfaces.get(interface).cloned() else {
+            return Err(SatisfyFailure::MissingFunction(interface.to_string()));
+        };
+        let first_method = info
+            .methods
+            .first()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| interface.to_string());
+        if depth > 32 {
+            return Err(SatisfyFailure::WrongSignature(first_method));
+        }
+        if let Type::Named(name) = ty {
+            if let Some(param) = self.type_env.params.get(name) {
+                if param.bounds.iter().any(|b| b == interface) {
+                    return Ok(());
+                }
+                return Err(SatisfyFailure::MissingFunction(first_method));
+            }
+        }
+        let builtin_ok = match (ty, interface) {
+            (Type::Int | Type::Bool | Type::String, "Equatable") => true,
+            (Type::Int, "Ordered") => true,
+            (Type::Int, "Add" | "Sub" | "Mul" | "Div" | "Rem") => true,
+            _ => false,
+        };
+        if builtin_ok {
+            return Ok(());
+        }
+        if matches!(ty, Type::Int | Type::Bool | Type::String) {
+            return Err(SatisfyFailure::MissingFunction(first_method));
+        }
+        for method in &info.methods {
+            let Some(cand) = self.functions.get(&method.name).cloned() else {
+                return Err(SatisfyFailure::MissingFunction(method.name.clone()));
+            };
+            if cand.params.len() != method.params.len() {
+                return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+            }
+            let conventions_match = cand
+                .params
+                .iter()
+                .zip(method.params.iter())
+                .all(|(c, m)| c.convention == m.convention);
+            if !conventions_match {
+                return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+            }
+            let expected_params: Vec<Type> = method
+                .params
+                .iter()
+                .map(|p| subst_self(&p.ty, ty))
+                .collect();
+            let expected_ret = subst_self(&method.ret, ty);
+            if cand.type_params.is_empty() {
+                let params_match = cand
+                    .params
+                    .iter()
+                    .zip(expected_params.iter())
+                    .all(|(p, e)| p.ty == *e);
+                if !params_match || cand.ret != expected_ret {
+                    return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+                }
+            } else {
+                let mut subst = HashMap::new();
+                let mut map = HashMap::new();
+                for p in &cand.type_params {
+                    let inf = self.fresh_infer();
+                    if let Type::Infer(id) = inf {
+                        subst.insert(id, inf.clone());
+                    }
+                    map.insert(p.name.clone(), inf);
+                }
+                let inst_params: Vec<Type> = cand
+                    .params
+                    .iter()
+                    .map(|p| subst_type(&p.ty, &map))
+                    .collect();
+                let inst_ret = subst_type(&cand.ret, &map);
+                let mut matched = inst_params.len() == expected_params.len();
+                if matched {
+                    for (p, e) in inst_params.iter().zip(expected_params.iter()) {
+                        if !unify_types_with(p, e, &mut subst) {
+                            matched = false;
+                            break;
+                        }
+                    }
+                }
+                if matched && !unify_types_with(&inst_ret, &expected_ret, &mut subst) {
+                    matched = false;
+                }
+                if !matched {
+                    return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+                }
+                let resolved_args: Vec<Type> = cand
+                    .type_params
+                    .iter()
+                    .map(|p| {
+                        let tmpl = map.get(&p.name).cloned().unwrap_or(Type::Void);
+                        resolve_infer_with(&tmpl, &subst)
+                    })
+                    .collect();
+                if resolved_args.iter().any(has_infer_type) {
+                    return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+                }
+                if !self.satisfies_bounds_silent(&cand.type_params, &resolved_args, depth + 1) {
+                    return Err(SatisfyFailure::WrongSignature(method.name.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn satisfies_bounds_silent(
+        &mut self,
+        params: &[TypeParamDecl],
+        args: &[Type],
+        depth: usize,
+    ) -> bool {
+        if params.len() != args.len() {
+            return false;
+        }
+        for (p, arg) in params.iter().zip(args.iter()) {
+            for bound in &p.bounds {
+                if bound.name == "Copyable" {
+                    if !self.is_copyable(arg) {
+                        return false;
+                    }
+                } else if self
+                    .satisfies_interface_silent(arg, &bound.name, depth + 1)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn satisfy_failure_message(
+        &self,
+        ty: &Type,
+        interface: &str,
+        failure: &SatisfyFailure,
+    ) -> String {
+        match failure {
+            SatisfyFailure::MissingFunction(method) => format!(
+                "type '{}' does not satisfy interface '{}': no matching function '{}'",
+                ty, interface, method
+            ),
+            SatisfyFailure::WrongSignature(method) => format!(
+                "type '{}' does not satisfy interface '{}': function '{}' has the wrong signature",
+                ty, interface, method
+            ),
+        }
+    }
+
+    fn check_operator_interface(&mut self, op: BinaryOp, lt: &Type, rt: &Type, span: Span) -> bool {
+        let Some((interface, _method)) = operator_interface(op) else {
+            return false;
+        };
+        if let Type::Named(name) = lt {
+            if let Some(info) = self.type_env.params.get(name) {
+                if info.bounds.iter().any(|b| b == interface) {
+                    return true;
+                }
+                self.push_error(
+                    span,
+                    format!(
+                        "operator '{}' on {} requires '{}: {}'",
+                        binary_symbol(op),
+                        lt,
+                        lt,
+                        interface
+                    ),
+                );
+                return false;
+            }
+        }
+        match self.satisfies_interface_silent(lt, interface, 0) {
+            Ok(()) => true,
+            Err(SatisfyFailure::MissingFunction(_)) => {
+                self.push_error(
+                    span,
+                    format!("cannot apply '{}' to {} and {}", binary_symbol(op), lt, rt),
+                );
+                false
+            }
+            Err(failure @ SatisfyFailure::WrongSignature(_)) => {
+                let message = self.satisfy_failure_message(lt, interface, &failure);
+                self.push_error(
+                    span,
+                    format!(
+                        "cannot apply '{}' to {} and {}: {}",
+                        binary_symbol(op),
+                        lt,
+                        rt,
+                        message
+                    ),
+                );
+                false
+            }
+        }
+    }
+
+    fn validate_nested_type_bounds(&mut self, ty: &Type, span: Span) {
+        if let Type::Generic { name, args } = ty {
+            if !args.iter().any(|a| self.has_infer(a)) {
+                for arg in args {
+                    self.validate_nested_type_bounds(arg, span);
+                }
+                self.validate_type_arg_bounds(name, args, span);
+            }
+        }
+    }
+
+    fn validate_type_arg_bounds(&mut self, decl_name: &str, args: &[Type], span: Span) {
+        let params = self
+            .structs
+            .get(decl_name)
+            .map(|s| s.type_params.clone())
+            .or_else(|| self.enums.get(decl_name).map(|e| e.type_params.clone()));
+        let Some(params) = params else {
+            return;
+        };
+        if params.len() != args.len() {
+            return;
+        }
+        for (p, arg) in params.iter().zip(args.iter()) {
+            for bound in &p.bounds {
+                if bound.name == "Copyable" {
+                    if !self.is_copyable(arg) {
+                        self.push_error(
+                            span,
+                            format!("type '{}' does not satisfy constraint 'Copyable'", arg),
+                        );
+                    }
+                } else if let Err(failure) = self.satisfies_interface_silent(arg, &bound.name, 0) {
+                    let message = self.satisfy_failure_message(arg, &bound.name, &failure);
+                    self.push_error(span, message);
+                }
+            }
+        }
+    }
+
+    fn constrained_method_sig(
+        &mut self,
+        receiver_ty: &Type,
+        method: &str,
+        span: Span,
+    ) -> Option<FnSig> {
+        let Type::Named(param_name) = receiver_ty else {
+            return None;
+        };
+        let info = self.type_env.params.get(param_name)?.clone();
+        let self_ty = Type::Named(param_name.clone());
+        let mut found = Vec::new();
+        for bound in &info.bounds {
+            if bound == "Copyable" {
+                continue;
+            }
+            if let Some(interface) = self.interfaces.get(bound) {
+                if let Some(m) = interface.methods.iter().find(|m| m.name == method) {
+                    let params: Vec<ParamSig> = m
+                        .params
+                        .iter()
+                        .map(|p| ParamSig {
+                            ty: subst_self(&p.ty, &self_ty),
+                            convention: p.convention,
+                        })
+                        .collect();
+                    let ret = subst_self(&m.ret, &self_ty);
+                    found.push((
+                        bound.clone(),
+                        FnSig {
+                            type_params: Vec::new(),
+                            params,
+                            ret,
+                        },
+                    ));
+                }
+            }
+        }
+        if found.is_empty() {
+            return None;
+        }
+        let first = &found[0].1;
+        for (_, other) in found.iter().skip(1) {
+            let same = other.ret == first.ret
+                && other.params.len() == first.params.len()
+                && other
+                    .params
+                    .iter()
+                    .zip(first.params.iter())
+                    .all(|(a, b)| a.ty == b.ty && a.convention == b.convention);
+            if !same {
+                self.push_error(
+                    span,
+                    format!(
+                        "ambiguous interface method '{}' on type parameter '{}'",
+                        method, param_name
+                    ),
+                );
+                break;
+            }
+        }
+        Some(first.clone())
+    }
+
+    fn subst_map_for(&self, params: &[TypeParamDecl], args: &[Type]) -> HashMap<String, Type> {
+        params
+            .iter()
+            .zip(args.iter())
+            .map(|(p, a)| (p.name.clone(), a.clone()))
+            .collect()
+    }
+
+    fn struct_parts(&self, ty: &Type) -> Option<(String, Vec<Type>, StructInfo)> {
+        match ty {
+            Type::Named(name) => self
+                .structs
+                .get(name)
+                .map(|s| (name.clone(), Vec::new(), s.clone())),
+            Type::Generic { name, args } => self
+                .structs
+                .get(name)
+                .map(|s| (name.clone(), args.clone(), s.clone())),
+            _ => None,
+        }
+    }
+
+    fn enum_parts(&self, ty: &Type) -> Option<(String, Vec<Type>, EnumInfo)> {
+        match ty {
+            Type::Named(name) => self
+                .enums
+                .get(name)
+                .map(|e| (name.clone(), Vec::new(), e.clone())),
+            Type::Generic { name, args } => self
+                .enums
+                .get(name)
+                .map(|e| (name.clone(), args.clone(), e.clone())),
+            _ => None,
+        }
+    }
+
+    fn substituted_fields(&self, info: &StructInfo, args: &[Type]) -> Option<Vec<FieldDecl>> {
+        if info.type_params.len() != args.len() {
+            return None;
+        }
+        let map = self.subst_map_for(&info.type_params, args);
+        Some(
+            info.fields
+                .iter()
+                .map(|f| {
+                    let mut nf = f.clone();
+                    nf.ty = subst_type(&f.ty, &map);
+                    nf
+                })
+                .collect(),
+        )
     }
 
     fn check_stmts(
@@ -499,12 +1296,69 @@ impl Checker {
                 init,
                 span,
             } => {
-                let valid = self.check_type_ref(ty, *ty_span, false);
+                let mut inferred_type = ty.clone();
+                let mut placeholder: Option<(String, Vec<TypeParamDecl>, Vec<Type>)> = None;
+                let mut valid = true;
+                if let Type::Named(generic_name) = ty {
+                    if let Some(arity) = self.type_arity(generic_name) {
+                        if arity > 0 {
+                            let params = self
+                                .structs
+                                .get(generic_name)
+                                .map(|s| s.type_params.clone())
+                                .or_else(|| {
+                                    self.enums.get(generic_name).map(|e| e.type_params.clone())
+                                })
+                                .unwrap_or_default();
+                            let args: Vec<Type> =
+                                params.iter().map(|_| self.fresh_infer()).collect();
+                            inferred_type = Type::Generic {
+                                name: generic_name.clone(),
+                                args: args.clone(),
+                            };
+                            placeholder = Some((generic_name.clone(), params, args));
+                        } else {
+                            valid = self.check_type_ref(ty, *ty_span, false);
+                        }
+                    } else {
+                        valid = self.check_type_ref(ty, *ty_span, false);
+                    }
+                } else {
+                    valid = self.check_type_ref(ty, *ty_span, false);
+                }
                 if valid {
-                    let init_ty = self.consume_owned(init, Some(ty), scopes, state);
+                    let init_ty = if let Some((name, params, args)) = &placeholder {
+                        let template = inferred_type.clone();
+                        let actual = self.consume_owned_template(init, &template, scopes, state);
+                        let resolved_args: Vec<Type> =
+                            args.iter().map(|a| self.resolve_infer(a)).collect();
+                        let unresolved = resolved_args.iter().any(|a| self.has_infer(a));
+                        if unresolved {
+                            if let Some(param) = self.unresolved_param_name(params, &resolved_args)
+                            {
+                                self.push_error(
+                                    *ty_span,
+                                    format!(
+                                        "cannot infer type parameter '{}' for type '{}'",
+                                        param, name
+                                    ),
+                                );
+                            }
+                        }
+                        inferred_type = make_type(name, resolved_args);
+                        if !unresolved {
+                            self.validate_nested_type_bounds(&inferred_type, *ty_span);
+                        }
+                        actual
+                    } else {
+                        self.consume_owned(init, Some(ty), scopes, state)
+                    };
                     if let Some(t) = init_ty {
-                        if t != *ty {
-                            self.push_error(*span, format!("cannot initialize {} with {}", ty, t));
+                        if t != inferred_type {
+                            self.push_error(
+                                *span,
+                                format!("cannot initialize {} with {}", inferred_type, t),
+                            );
                         }
                     }
                 }
@@ -521,7 +1375,7 @@ impl Checker {
                     scope.insert(
                         name.clone(),
                         VarInfo {
-                            ty: ty.clone(),
+                            ty: inferred_type,
                             kind,
                             id,
                         },
@@ -673,31 +1527,29 @@ impl Checker {
     fn resolve_field_path(&mut self, root_ty: &Type, fields: &[FieldStep]) -> Option<Type> {
         let mut current = root_ty.clone();
         for step in fields {
-            match &current {
-                Type::Named(name) if self.structs.contains_key(name) => {
-                    let next = self
-                        .structs
-                        .get(name)
-                        .and_then(|info| info.fields.iter().find(|f| f.name == step.name))
-                        .map(|f| f.ty.clone());
-                    match next {
-                        Some(ty) => current = ty,
-                        None => {
-                            self.push_error(
-                                step.span,
-                                format!("struct '{}' has no field '{}'", name, step.name),
-                            );
-                            return None;
-                        }
+            if let Some((name, args, info)) = self.struct_parts(&current) {
+                let next = self.substituted_fields(&info, &args).and_then(|fields| {
+                    fields
+                        .iter()
+                        .find(|f| f.name == step.name)
+                        .map(|f| f.ty.clone())
+                });
+                match next {
+                    Some(ty) => current = ty,
+                    None => {
+                        self.push_error(
+                            step.span,
+                            format!("struct '{}' has no field '{}'", name, step.name),
+                        );
+                        return None;
                     }
                 }
-                other => {
-                    self.push_error(
-                        step.span,
-                        format!("cannot access field '{}' on {}", step.name, other),
-                    );
-                    return None;
-                }
+            } else {
+                self.push_error(
+                    step.span,
+                    format!("cannot access field '{}' on {}", step.name, current),
+                );
+                return None;
             }
         }
         Some(current)
@@ -831,13 +1683,13 @@ impl Checker {
         if is_void {
             self.push_error(span, "cannot switch on void");
         }
-        let enum_scrutinee = match &scrutinee_ty {
-            Some(Type::Named(name)) if self.enums.contains_key(name) => Some(name.clone()),
-            _ => None,
-        };
+        let enum_scrutinee = scrutinee_ty
+            .as_ref()
+            .and_then(|ty| self.enum_parts(ty))
+            .map(|(name, args, _)| (name, args));
         let enum_info = enum_scrutinee
             .as_ref()
-            .and_then(|name| self.enums.get(name).cloned());
+            .and_then(|(name, _)| self.enums.get(name).cloned());
         let mut seen_default = false;
         let mut covered: HashSet<String> = HashSet::new();
         let mut all_arms_return = true;
@@ -947,13 +1799,10 @@ impl Checker {
         allow_bindings: bool,
         state: &mut MoveState,
     ) -> Option<String> {
-        let enum_scrutinee = match scrutinee_ty {
-            Type::Named(name) => self
-                .enums
-                .get(name)
-                .cloned()
-                .map(|info| (name.clone(), info)),
-            _ => None,
+        let enum_scrutinee = if let Some((name, args, info)) = self.enum_parts(scrutinee_ty) {
+            Some((name, args, info))
+        } else {
+            None
         };
         match &pattern.kind {
             PatternKind::Literal(literal) => {
@@ -962,7 +1811,7 @@ impl Checker {
                     Literal::Bool(_) => Type::Bool,
                     Literal::Str(_) => Type::String,
                 };
-                if let Some((enum_name, _)) = &enum_scrutinee {
+                if let Some((enum_name, _, _)) = &enum_scrutinee {
                     self.push_error(
                         pattern.span,
                         format!(
@@ -979,7 +1828,7 @@ impl Checker {
                 None
             }
             PatternKind::Name(name) => {
-                if let Some((enum_name, info)) = &enum_scrutinee {
+                if let Some((enum_name, _, info)) = &enum_scrutinee {
                     if let Some(variant) = info.variants.iter().find(|v| v.name == *name) {
                         if !variant.fields.is_empty() {
                             self.push_error(
@@ -1040,7 +1889,7 @@ impl Checker {
                 variant_span,
                 bindings,
             } => {
-                let Some((scrutinee_enum, info)) = enum_scrutinee else {
+                let Some((scrutinee_enum, scrutinee_args, info)) = enum_scrutinee else {
                     self.push_error(
                         pattern.span,
                         format!("variant pattern cannot match {}", scrutinee_ty),
@@ -1142,6 +1991,7 @@ impl Checker {
                         }
                     }
                 }
+                let map = self.subst_map_for(&info.type_params, &scrutinee_args);
                 let mut seen = HashSet::new();
                 for (i, binding) in bindings.iter().enumerate() {
                     if !seen.insert(binding.name.clone()) {
@@ -1153,7 +2003,8 @@ impl Checker {
                     }
                     if allow_bindings {
                         if let Some(field) = variant_decl.fields.get(i) {
-                            let kind = if binding.is_take || self.is_copyable(&field.ty) {
+                            let field_ty = subst_type(&field.ty, &map);
+                            let kind = if binding.is_take || self.is_copyable(&field_ty) {
                                 VarKind::Mutable
                             } else {
                                 VarKind::ReadOnlyBinding
@@ -1162,7 +2013,7 @@ impl Checker {
                             scopes.last_mut().unwrap().insert(
                                 binding.name.clone(),
                                 VarInfo {
-                                    ty: field.ty.clone(),
+                                    ty: field_ty,
                                     kind,
                                     id,
                                 },
@@ -1176,15 +2027,9 @@ impl Checker {
     }
 
     fn struct_field_type(&self, ty: &Type, field: &str) -> Option<Type> {
-        match ty {
-            Type::Named(name) => self.structs.get(name).and_then(|s| {
-                s.fields
-                    .iter()
-                    .find(|f| f.name == field)
-                    .map(|f| f.ty.clone())
-            }),
-            _ => None,
-        }
+        let (_, args, info) = self.struct_parts(ty)?;
+        let fields = self.substituted_fields(&info, &args)?;
+        fields.into_iter().find(|f| f.name == field).map(|f| f.ty)
     }
 
     fn place_of_expr(
@@ -1195,8 +2040,8 @@ impl Checker {
     ) -> Option<(PlaceKey, VarInfo)> {
         match expr {
             Expr::Ident(name, _) => {
-                if let Some(Type::Named(enum_name)) = expected {
-                    if let Some(info) = self.enums.get(enum_name) {
+                if let Some(exp) = expected {
+                    if let Some((_, _, info)) = self.enum_parts(exp) {
                         if info.variants.iter().any(|v| v.name == *name) {
                             return None;
                         }
@@ -1333,6 +2178,51 @@ impl Checker {
         }
     }
 
+    fn has_unconstrained_param(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Named(name) => self
+                .type_env
+                .params
+                .get(name)
+                .is_some_and(|info| !info.bounds.iter().any(|b| b == "Copyable")),
+            Type::Generic { name, args } => {
+                if let Some(info) = self.type_env.params.get(name) {
+                    if !info.bounds.iter().any(|b| b == "Copyable") {
+                        return true;
+                    }
+                }
+                args.iter().any(|a| self.has_unconstrained_param(a))
+            }
+            _ => false,
+        }
+    }
+
+    fn consume_place_if_needed(
+        &mut self,
+        expr: &Expr,
+        expected: &Type,
+        scopes: &[HashMap<String, VarInfo>],
+        state: &mut MoveState,
+    ) {
+        if self.is_copyable(expected) {
+            return;
+        }
+        if let Some((place, info)) = self.place_of_expr(expr, Some(expected), scopes) {
+            let movable = matches!(info.kind, VarKind::Mutable | VarKind::TakeParam);
+            if !movable && self.has_unconstrained_param(expected) {
+                self.push_error(
+                    expr_span(expr),
+                    format!(
+                        "cannot copy value of type '{}' without 'Copyable' constraint",
+                        expected
+                    ),
+                );
+            } else {
+                self.move_place(&place, info.kind, expr_span(expr), state);
+            }
+        }
+    }
+
     fn consume_owned(
         &mut self,
         expr: &Expr,
@@ -1342,16 +2232,197 @@ impl Checker {
     ) -> Option<Type> {
         let ty = self.check_expr(expr, expected, scopes, state)?;
         if let Some(expected_ty) = expected {
-            if !self.is_copyable(expected_ty) {
-                if let Some((place, info)) = self.place_of_expr(expr, expected, scopes) {
-                    self.move_place(&place, info.kind, expr_span(expr), state);
-                }
-            }
+            self.consume_place_if_needed(expr, expected_ty, scopes, state);
         }
         Some(ty)
     }
 
+    fn consume_owned_template(
+        &mut self,
+        expr: &Expr,
+        expected: &Type,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        let resolved = self.resolve_infer(expected);
+        let ty = self.check_expr(expr, Some(&resolved), scopes, state)?;
+        if self.has_infer(&resolved) {
+            let _ = self.unify_types(&resolved, &ty);
+            let actual_expected = self.resolve_infer(&resolved);
+            self.consume_place_if_needed(expr, &actual_expected, scopes, state);
+        } else {
+            self.consume_place_if_needed(expr, &resolved, scopes, state);
+        }
+        Some(ty)
+    }
+
+    fn unresolved_param_name(&self, params: &[TypeParamDecl], args: &[Type]) -> Option<String> {
+        params
+            .iter()
+            .zip(args.iter())
+            .find(|(_, arg)| self.has_infer(&self.resolve_infer(arg)))
+            .map(|(p, _)| p.name.clone())
+    }
+
     fn check_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        let resolved = expected.map(|t| self.resolve_infer(t));
+        if let Some(exp) = &resolved {
+            if self.has_infer(exp) {
+                return self.check_expr_with_infer(expr, exp.clone(), scopes, state);
+            }
+        }
+        self.check_expr_base(expr, resolved.as_ref(), scopes, state)
+    }
+
+    fn check_expr_with_infer(
+        &mut self,
+        expr: &Expr,
+        exp: Type,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        match expr {
+            Expr::StructLiteral {
+                type_name,
+                fields,
+                span,
+            } => {
+                let actual = self.check_struct_literal_expr(
+                    type_name,
+                    fields,
+                    *span,
+                    Some(&exp),
+                    scopes,
+                    state,
+                )?;
+                let _ = self.unify_types(&exp, &actual);
+                Some(self.resolve_infer(&actual))
+            }
+            Expr::Call { name, args, span } => {
+                if let Some((base, _, info)) = self.enum_parts(&exp) {
+                    if info.variants.iter().any(|v| v.name == *name) {
+                        let actual = self.check_enum_variant(
+                            &base,
+                            name,
+                            *span,
+                            args,
+                            *span,
+                            Some(&exp),
+                            scopes,
+                            state,
+                        )?;
+                        let _ = self.unify_types(&exp, &actual);
+                        return Some(self.resolve_infer(&actual));
+                    }
+                }
+                let actual = self.check_expr_base(expr, None, scopes, state)?;
+                let _ = self.unify_types(&exp, &actual);
+                Some(actual)
+            }
+            Expr::Ident(name, span) => {
+                if let Some((base, _, info)) = self.enum_parts(&exp) {
+                    if let Some(variant) = info.variants.iter().find(|v| v.name == *name) {
+                        if !variant.fields.is_empty() {
+                            self.push_error(
+                                *span,
+                                format!(
+                                    "variant '{}' expects {} argument{}, got 0",
+                                    name,
+                                    variant.fields.len(),
+                                    plural_arguments(variant.fields.len())
+                                ),
+                            );
+                            return None;
+                        }
+                        let actual = self.check_enum_variant(
+                            &base,
+                            name,
+                            *span,
+                            &[],
+                            *span,
+                            Some(&exp),
+                            scopes,
+                            state,
+                        )?;
+                        let _ = self.unify_types(&exp, &actual);
+                        return Some(self.resolve_infer(&actual));
+                    }
+                }
+                let actual = self.check_expr_base(expr, None, scopes, state)?;
+                let _ = self.unify_types(&exp, &actual);
+                Some(actual)
+            }
+            Expr::Field {
+                object,
+                field,
+                field_span,
+                ..
+            } => {
+                if let Expr::Ident(base_name, base_span) = object.as_ref() {
+                    if let Some((base, _, info)) = self.enum_parts(&exp) {
+                        if base == *base_name && info.variants.iter().any(|v| v.name == *field) {
+                            let actual = self.check_enum_variant(
+                                base_name,
+                                field,
+                                *field_span,
+                                &[],
+                                Span::new(base_span.start, field_span.end),
+                                Some(&exp),
+                                scopes,
+                                state,
+                            )?;
+                            let _ = self.unify_types(&exp, &actual);
+                            return Some(self.resolve_infer(&actual));
+                        }
+                    }
+                }
+                let actual = self.check_expr_base(expr, None, scopes, state)?;
+                let _ = self.unify_types(&exp, &actual);
+                Some(actual)
+            }
+            Expr::QualifiedCall {
+                type_name,
+                variant,
+                variant_span,
+                args,
+                span,
+                ..
+            } => {
+                if let Some((base, _, info)) = self.enum_parts(&exp) {
+                    if base == *type_name && info.variants.iter().any(|v| v.name == *variant) {
+                        let actual = self.check_enum_variant(
+                            type_name,
+                            variant,
+                            *variant_span,
+                            args,
+                            *span,
+                            Some(&exp),
+                            scopes,
+                            state,
+                        )?;
+                        let _ = self.unify_types(&exp, &actual);
+                        return Some(self.resolve_infer(&actual));
+                    }
+                }
+                let actual = self.check_expr_base(expr, None, scopes, state)?;
+                let _ = self.unify_types(&exp, &actual);
+                Some(actual)
+            }
+            _ => {
+                let actual = self.check_expr_base(expr, None, scopes, state)?;
+                let _ = self.unify_types(&exp, &actual);
+                Some(actual)
+            }
+        }
+    }
+
+    fn check_expr_base(
         &mut self,
         expr: &Expr,
         expected: Option<&Type>,
@@ -1363,13 +2434,22 @@ impl Checker {
             Expr::Bool(_, _) => Some(Type::Bool),
             Expr::Str(_, _) => Some(Type::String),
             Expr::Ident(name, span) => {
-                if let Some(Type::Named(enum_name)) = expected {
-                    if let Some(info) = self.enums.get(enum_name).cloned() {
+                if let Some(exp) = expected {
+                    if let Some((enum_name, _, info)) = self.enum_parts(exp) {
                         if let Some(variant) =
                             info.variants.iter().find(|v| v.name == *name).cloned()
                         {
                             if variant.fields.is_empty() {
-                                return Some(Type::Named(enum_name.clone()));
+                                return self.check_enum_variant(
+                                    &enum_name,
+                                    name,
+                                    *span,
+                                    &[],
+                                    *span,
+                                    Some(exp),
+                                    scopes,
+                                    state,
+                                );
                             } else {
                                 self.push_error(
                                     *span,
@@ -1440,6 +2520,8 @@ impl Checker {
                     return None;
                 };
                 let is_int = lt == Type::Int && rt == Type::Int;
+                let any_primitive = matches!(&lt, Type::Int | Type::Bool | Type::String)
+                    || matches!(&rt, Type::Int | Type::Bool | Type::String);
                 let bad = |this: &mut Self| {
                     this.push_error(
                         *span,
@@ -1455,22 +2537,34 @@ impl Checker {
                     | BinaryOp::Rem => {
                         if is_int {
                             Some(Type::Int)
-                        } else {
+                        } else if any_primitive || lt != rt {
                             bad(self)
+                        } else if self.check_operator_interface(*op, &lt, &rt, *span) {
+                            Some(lt)
+                        } else {
+                            None
                         }
                     }
                     BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                         if is_int {
                             Some(Type::Bool)
-                        } else {
+                        } else if any_primitive || lt != rt {
                             bad(self)
+                        } else if self.check_operator_interface(*op, &lt, &rt, *span) {
+                            Some(Type::Bool)
+                        } else {
+                            None
                         }
                     }
                     BinaryOp::Eq | BinaryOp::Ne => {
                         if lt == rt && matches!(&lt, Type::Int | Type::Bool | Type::String) {
                             Some(Type::Bool)
-                        } else {
+                        } else if lt != rt || any_primitive {
                             bad(self)
+                        } else if self.check_operator_interface(*op, &lt, &rt, *span) {
+                            Some(Type::Bool)
+                        } else {
+                            None
                         }
                     }
                     BinaryOp::And | BinaryOp::Or => {
@@ -1488,25 +2582,20 @@ impl Checker {
                 field_span,
                 ..
             } => {
-                if let Expr::Ident(base_name, _) = object.as_ref() {
+                if let Expr::Ident(base_name, base_span) = object.as_ref() {
                     if self.enums.contains_key(base_name) {
                         let info = self.enums.get(base_name).unwrap().clone();
-                        if let Some(variant) =
-                            info.variants.iter().find(|v| v.name == *field).cloned()
-                        {
-                            if !variant.fields.is_empty() {
-                                self.push_error(
-                                    *field_span,
-                                    format!(
-                                        "variant '{}' expects {} argument{}, got 0",
-                                        field,
-                                        variant.fields.len(),
-                                        plural_arguments(variant.fields.len())
-                                    ),
-                                );
-                                return None;
-                            }
-                            return Some(Type::Named(base_name.clone()));
+                        if info.variants.iter().any(|v| v.name == *field) {
+                            return self.check_enum_variant(
+                                base_name,
+                                field,
+                                *field_span,
+                                &[],
+                                Span::new(base_span.start, field_span.end),
+                                expected,
+                                scopes,
+                                state,
+                            );
                         } else {
                             self.push_error(
                                 *field_span,
@@ -1527,32 +2616,35 @@ impl Checker {
                     return Some(info.ty);
                 }
                 let obj_ty = self.check_expr(object, None, scopes, state)?;
-                match &obj_ty {
-                    Type::Named(name) if self.structs.contains_key(name) => {
-                        let field_ty = self.structs.get(name).and_then(|info| {
-                            info.fields
-                                .iter()
-                                .find(|f| f.name == *field)
-                                .map(|f| f.ty.clone())
+                if let Some((name, _, info)) = self.struct_parts(&obj_ty) {
+                    let field_ty = self
+                        .substituted_fields(
+                            &info,
+                            &match &obj_ty {
+                                Type::Named(_) => Vec::new(),
+                                Type::Generic { args, .. } => args.clone(),
+                                _ => Vec::new(),
+                            },
+                        )
+                        .and_then(|fields| {
+                            fields.into_iter().find(|f| f.name == *field).map(|f| f.ty)
                         });
-                        match field_ty {
-                            Some(ty) => Some(ty),
-                            None => {
-                                self.push_error(
-                                    *field_span,
-                                    format!("struct '{}' has no field '{}'", name, field),
-                                );
-                                None
-                            }
+                    match field_ty {
+                        Some(ty) => Some(ty),
+                        None => {
+                            self.push_error(
+                                *field_span,
+                                format!("struct '{}' has no field '{}'", name, field),
+                            );
+                            None
                         }
                     }
-                    other => {
-                        self.push_error(
-                            *field_span,
-                            format!("cannot access field '{}' on {}", field, other),
-                        );
-                        None
-                    }
+                } else {
+                    self.push_error(
+                        *field_span,
+                        format!("cannot access field '{}' on {}", field, obj_ty),
+                    );
+                    None
                 }
             }
             Expr::QualifiedCall {
@@ -1563,29 +2655,17 @@ impl Checker {
                 args,
                 span,
             } => {
-                if let Some(info) = self.enums.get(type_name).cloned() {
-                    if let Some(variant_decl) =
-                        info.variants.iter().find(|v| v.name == *variant).cloned()
-                    {
-                        return self.check_variant_args(
-                            &variant_decl,
-                            variant,
-                            type_name,
-                            args,
-                            *span,
-                            scopes,
-                            state,
-                        );
-                    } else {
-                        self.push_error(
-                            *variant_span,
-                            format!("enum '{}' has no variant '{}'", type_name, variant),
-                        );
-                        for arg in args {
-                            let _ = self.check_expr(arg, None, scopes, state);
-                        }
-                        return None;
-                    }
+                if self.enums.contains_key(type_name) {
+                    return self.check_enum_variant(
+                        type_name,
+                        variant,
+                        *variant_span,
+                        args,
+                        *span,
+                        expected,
+                        scopes,
+                        state,
+                    );
                 } else if self.structs.contains_key(type_name) {
                     self.push_error(
                         *type_name_span,
@@ -1603,6 +2683,7 @@ impl Checker {
                         *variant_span,
                         args,
                         *span,
+                        expected,
                         scopes,
                         state,
                     );
@@ -1618,197 +2699,451 @@ impl Checker {
                 type_name,
                 fields,
                 span,
-            } => {
-                let target_name = match type_name {
-                    Some((name, name_span)) => {
-                        if self.structs.contains_key(name) {
-                            Some(name.clone())
-                        } else if self.enums.contains_key(name) {
-                            self.push_error(*name_span, format!("type '{}' is not a struct", name));
-                            None
-                        } else {
-                            self.push_error(*name_span, format!("unknown type '{}'", name));
-                            None
-                        }
-                    }
-                    None => match expected {
-                        Some(Type::Named(name)) if self.structs.contains_key(name) => {
-                            Some(name.clone())
-                        }
-                        _ => {
-                            self.push_error(*span, "struct literal needs an expected struct type");
-                            None
-                        }
-                    },
-                };
-                let Some(struct_name) = target_name else {
-                    match fields {
-                        StructLiteralFields::Positional(values) => {
-                            for value in values {
-                                let _ = self.check_expr(value, None, scopes, state);
-                            }
-                        }
-                        StructLiteralFields::Named(named) => {
-                            for field in named {
-                                let _ = self.check_expr(&field.value, None, scopes, state);
-                            }
-                        }
-                    }
-                    return None;
-                };
-                let decl_fields = self
-                    .structs
-                    .get(&struct_name)
-                    .map(|info| info.fields.clone())
-                    .unwrap_or_default();
-                match fields {
-                    StructLiteralFields::Positional(values) => {
-                        let count = decl_fields.len();
-                        if values.len() > count {
-                            self.push_error(
-                                *span,
-                                format!(
-                                    "too many fields for struct '{}': expected {}, got {}",
-                                    struct_name,
-                                    count,
-                                    values.len()
-                                ),
-                            );
-                        }
-                        for (i, value) in values.iter().enumerate() {
-                            if let Some(field) = decl_fields.get(i) {
-                                let actual =
-                                    self.consume_owned(value, Some(&field.ty), scopes, state);
-                                if let Some(actual) = actual {
-                                    if self.is_known_type(&field.ty) && actual != field.ty {
-                                        self.push_error(
-                                            expr_span(value),
-                                            format!(
-                                                "field '{}' of struct '{}' expects {}, found {}",
-                                                field.name, struct_name, field.ty, actual
-                                            ),
-                                        );
-                                    }
-                                }
-                            } else {
-                                let _ = self.check_expr(value, None, scopes, state);
-                            }
-                        }
-                        for field in decl_fields.iter().skip(values.len()) {
-                            if field.default.is_none() {
-                                self.push_error(
-                                    *span,
-                                    format!(
-                                        "missing field '{}' in struct '{}'",
-                                        field.name, struct_name
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    StructLiteralFields::Named(named) => {
-                        let mut seen = HashSet::new();
-                        for field in named {
-                            let decl = decl_fields.iter().find(|d| d.name == field.name).cloned();
-                            match decl {
-                                None => {
-                                    self.push_error(
-                                        field.name_span,
-                                        format!(
-                                            "struct '{}' has no field '{}'",
-                                            struct_name, field.name
-                                        ),
-                                    );
-                                    let _ = self.check_expr(&field.value, None, scopes, state);
-                                }
-                                Some(decl) => {
-                                    if !seen.insert(decl.name.clone()) {
-                                        self.push_error(
-                                            field.name_span,
-                                            format!(
-                                                "duplicate field '{}' in struct literal",
-                                                field.name
-                                            ),
-                                        );
-                                        let _ = self.consume_owned(
-                                            &field.value,
-                                            Some(&decl.ty),
-                                            scopes,
-                                            state,
-                                        );
-                                    } else {
-                                        let actual = self.consume_owned(
-                                            &field.value,
-                                            Some(&decl.ty),
-                                            scopes,
-                                            state,
-                                        );
-                                        if let Some(actual) = actual {
-                                            if self.is_known_type(&decl.ty) && actual != decl.ty {
-                                                self.push_error(
-                                                    expr_span(&field.value),
-                                                    format!(
-                                                        "field '{}' of struct '{}' expects {}, found {}",
-                                                        decl.name,
-                                                        struct_name,
-                                                        decl.ty,
-                                                        actual
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        for decl in &decl_fields {
-                            if !seen.contains(&decl.name) && decl.default.is_none() {
-                                self.push_error(
-                                    *span,
-                                    format!(
-                                        "missing field '{}' in struct '{}'",
-                                        decl.name, struct_name
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
-                Some(Type::Named(struct_name))
-            }
+            } => self.check_struct_literal_expr(type_name, fields, *span, expected, scopes, state),
             Expr::MethodCall {
                 receiver,
                 method,
                 method_span,
                 args,
                 span,
-            } => self.check_method_call(receiver, method, *method_span, args, *span, scopes, state),
+            } => self.check_method_call(
+                receiver,
+                method,
+                *method_span,
+                args,
+                *span,
+                expected,
+                scopes,
+                state,
+            ),
             Expr::Call { name, args, span } => {
-                if let Some(Type::Named(enum_name)) = expected {
-                    if let Some(info) = self.enums.get(enum_name).cloned() {
-                        if let Some(variant) =
-                            info.variants.iter().find(|v| v.name == *name).cloned()
-                        {
-                            return self.check_variant_args(
-                                &variant, name, enum_name, args, *span, scopes, state,
+                if let Some(exp) = expected {
+                    if let Some((enum_name, _, info)) = self.enum_parts(exp) {
+                        if info.variants.iter().any(|v| v.name == *name) {
+                            return self.check_enum_variant(
+                                &enum_name,
+                                name,
+                                *span,
+                                args,
+                                *span,
+                                Some(exp),
+                                scopes,
+                                state,
                             );
                         }
                     }
                 }
+                let mut prechecked_first: Option<Type> = None;
+                let first_arg_ty = if let Some(first_arg) = args.first() {
+                    if let Some((_, first_info)) = self.place_of_expr(first_arg, None, scopes) {
+                        Some(first_info.ty)
+                    } else if !self.type_env.params.is_empty()
+                        && self.name_is_bound_interface_method(name)
+                    {
+                        let ty = self.check_expr(first_arg, None, scopes, state);
+                        prechecked_first = ty.clone();
+                        ty
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(first_ty) = &first_arg_ty {
+                    if let Some(sig) = self.constrained_method_sig(first_ty, name, *span) {
+                        let arg_refs: Vec<&Expr> = args.iter().collect();
+                        return self.check_user_call(
+                            name,
+                            &sig,
+                            &arg_refs,
+                            *span,
+                            expected,
+                            scopes,
+                            state,
+                            prechecked_first.as_ref(),
+                        );
+                    }
+                }
                 if let Some(sig) = self.functions.get(name).cloned() {
                     let arg_refs: Vec<&Expr> = args.iter().collect();
-                    return self.check_user_call(name, &sig, &arg_refs, *span, scopes, state);
+                    return self.check_user_call(
+                        name,
+                        &sig,
+                        &arg_refs,
+                        *span,
+                        expected,
+                        scopes,
+                        state,
+                        prechecked_first.as_ref(),
+                    );
                 }
                 if let Some(b) = builtins::lookup(name) {
-                    return self.check_builtin_call(name, &b, args, *span, scopes, state);
+                    return self.check_builtin_call(
+                        name,
+                        &b,
+                        args,
+                        *span,
+                        scopes,
+                        state,
+                        prechecked_first.as_ref(),
+                    );
                 }
                 self.push_error(*span, format!("undefined function '{}'", name));
-                for arg in args {
+                for (i, arg) in args.iter().enumerate() {
+                    if i == 0 && prechecked_first.is_some() {
+                        continue;
+                    }
                     let _ = self.check_expr(arg, None, scopes, state);
                 }
                 None
             }
         }
+    }
+
+    fn check_struct_literal_expr(
+        &mut self,
+        type_name: &Option<(String, Span)>,
+        fields: &StructLiteralFields,
+        span: Span,
+        expected: Option<&Type>,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        let target_name = match type_name {
+            Some((name, name_span)) => {
+                if self.structs.contains_key(name) {
+                    Some(name.clone())
+                } else if self.enums.contains_key(name) {
+                    self.push_error(*name_span, format!("type '{}' is not a struct", name));
+                    None
+                } else {
+                    self.push_error(*name_span, format!("unknown type '{}'", name));
+                    None
+                }
+            }
+            None => match expected {
+                Some(Type::Named(name)) if self.structs.contains_key(name) => Some(name.clone()),
+                Some(Type::Generic { name, .. }) if self.structs.contains_key(name) => {
+                    Some(name.clone())
+                }
+                _ => {
+                    self.push_error(span, "struct literal needs an expected struct type");
+                    None
+                }
+            },
+        };
+        let Some(struct_name) = target_name else {
+            match fields {
+                StructLiteralFields::Positional(values) => {
+                    for value in values {
+                        let _ = self.check_expr(value, None, scopes, state);
+                    }
+                }
+                StructLiteralFields::Named(named) => {
+                    for field in named {
+                        let _ = self.check_expr(&field.value, None, scopes, state);
+                    }
+                }
+            }
+            return None;
+        };
+        let info = self.structs.get(&struct_name).cloned()?;
+        let inferred_here = !matches!(
+            expected,
+            Some(Type::Generic { name, args })
+                if *name == struct_name && args.len() == info.type_params.len()
+        );
+        let mut type_args = Vec::new();
+        let mut template_from_expected = false;
+        if !info.type_params.is_empty() {
+            if let Some(Type::Generic { name, args }) = expected {
+                if *name == struct_name && args.len() == info.type_params.len() {
+                    type_args = args.clone();
+                    template_from_expected = args.iter().any(|a| self.has_infer(a));
+                }
+            }
+            if type_args.is_empty() {
+                type_args = info
+                    .type_params
+                    .iter()
+                    .map(|_| self.fresh_infer())
+                    .collect();
+            }
+        }
+        let map = self.subst_map_for(&info.type_params, &type_args);
+        let decl_fields: Vec<FieldDecl> = info
+            .fields
+            .iter()
+            .map(|f| {
+                let mut nf = f.clone();
+                nf.ty = subst_type(&f.ty, &map);
+                nf
+            })
+            .collect();
+        match fields {
+            StructLiteralFields::Positional(values) => {
+                let count = decl_fields.len();
+                if values.len() > count {
+                    self.push_error(
+                        span,
+                        format!(
+                            "too many fields for struct '{}': expected {}, got {}",
+                            struct_name,
+                            count,
+                            values.len()
+                        ),
+                    );
+                }
+                for (i, value) in values.iter().enumerate() {
+                    if let Some(field) = decl_fields.get(i) {
+                        let actual = self.consume_owned_template(value, &field.ty, scopes, state);
+                        let expected_ty = self.resolve_infer(&field.ty);
+                        if let Some(actual) = actual {
+                            if !self.has_infer(&expected_ty)
+                                && self.is_known_type(&expected_ty)
+                                && actual != expected_ty
+                            {
+                                self.push_error(
+                                    expr_span(value),
+                                    format!(
+                                        "field '{}' of struct '{}' expects {}, found {}",
+                                        field.name, struct_name, expected_ty, actual
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        let _ = self.check_expr(value, None, scopes, state);
+                    }
+                }
+                for field in decl_fields.iter().skip(values.len()) {
+                    if field.default.is_none() {
+                        self.push_error(
+                            span,
+                            format!("missing field '{}' in struct '{}'", field.name, struct_name),
+                        );
+                    }
+                }
+            }
+            StructLiteralFields::Named(named) => {
+                let mut seen = HashSet::new();
+                for field in named {
+                    let decl = decl_fields.iter().find(|d| d.name == field.name).cloned();
+                    match decl {
+                        None => {
+                            self.push_error(
+                                field.name_span,
+                                format!("struct '{}' has no field '{}'", struct_name, field.name),
+                            );
+                            let _ = self.check_expr(&field.value, None, scopes, state);
+                        }
+                        Some(decl) => {
+                            if !seen.insert(decl.name.clone()) {
+                                self.push_error(
+                                    field.name_span,
+                                    format!("duplicate field '{}' in struct literal", field.name),
+                                );
+                                let _ = self.consume_owned_template(
+                                    &field.value,
+                                    &decl.ty,
+                                    scopes,
+                                    state,
+                                );
+                            } else {
+                                let actual = self.consume_owned_template(
+                                    &field.value,
+                                    &decl.ty,
+                                    scopes,
+                                    state,
+                                );
+                                let expected_ty = self.resolve_infer(&decl.ty);
+                                if let Some(actual) = actual {
+                                    if !self.has_infer(&expected_ty)
+                                        && self.is_known_type(&expected_ty)
+                                        && actual != expected_ty
+                                    {
+                                        self.push_error(
+                                            expr_span(&field.value),
+                                            format!(
+                                                "field '{}' of struct '{}' expects {}, found {}",
+                                                decl.name, struct_name, expected_ty, actual
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for decl in &decl_fields {
+                    if !seen.contains(&decl.name) && decl.default.is_none() {
+                        self.push_error(
+                            span,
+                            format!("missing field '{}' in struct '{}'", decl.name, struct_name),
+                        );
+                    }
+                }
+            }
+        }
+        let resolved_args: Vec<Type> = type_args.iter().map(|a| self.resolve_infer(a)).collect();
+        if !info.type_params.is_empty()
+            && resolved_args.iter().any(|a| self.has_infer(a))
+            && !template_from_expected
+        {
+            if let Some(param) = self.unresolved_param_name(&info.type_params, &resolved_args) {
+                self.push_error(
+                    span,
+                    format!(
+                        "cannot infer type parameter '{}' for type '{}'",
+                        param, struct_name
+                    ),
+                );
+            }
+            return None;
+        }
+        if inferred_here && !resolved_args.iter().any(|a| self.has_infer(a)) {
+            self.validate_type_arg_bounds(&struct_name, &resolved_args, span);
+        }
+        Some(make_type(&struct_name, resolved_args))
+    }
+
+    fn check_enum_variant(
+        &mut self,
+        enum_name: &str,
+        variant_name: &str,
+        variant_span: Span,
+        args: &[Expr],
+        call_span: Span,
+        expected: Option<&Type>,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) -> Option<Type> {
+        let info = self.enums.get(enum_name).cloned()?;
+        let Some(variant_decl) = info
+            .variants
+            .iter()
+            .find(|v| v.name == variant_name)
+            .cloned()
+        else {
+            self.push_error(
+                variant_span,
+                format!("enum '{}' has no variant '{}'", enum_name, variant_name),
+            );
+            for arg in args {
+                let _ = self.check_expr(arg, None, scopes, state);
+            }
+            return None;
+        };
+        let inferred_here = !matches!(
+            expected,
+            Some(Type::Generic { name, args })
+                if *name == enum_name && args.len() == info.type_params.len()
+        );
+        let mut type_args = Vec::new();
+        let mut template_from_expected = false;
+        if !info.type_params.is_empty() {
+            if let Some(Type::Generic {
+                name,
+                args: exp_args,
+            }) = expected
+            {
+                if *name == enum_name && exp_args.len() == info.type_params.len() {
+                    type_args = exp_args.clone();
+                    template_from_expected = exp_args.iter().any(|a| self.has_infer(a));
+                }
+            }
+            if type_args.is_empty() {
+                type_args = info
+                    .type_params
+                    .iter()
+                    .map(|_| self.fresh_infer())
+                    .collect();
+            }
+        }
+        let map = self.subst_map_for(&info.type_params, &type_args);
+        let variant_fields: Vec<FieldDecl> = variant_decl
+            .fields
+            .iter()
+            .map(|f| {
+                let mut nf = f.clone();
+                nf.ty = subst_type(&f.ty, &map);
+                nf
+            })
+            .collect();
+        if args.len() != variant_fields.len() {
+            self.push_error(
+                call_span,
+                format!(
+                    "variant '{}' expects {} argument{}, got {}",
+                    variant_name,
+                    variant_fields.len(),
+                    plural_arguments(variant_fields.len()),
+                    args.len()
+                ),
+            );
+            for arg in args {
+                let _ = self.check_expr(arg, None, scopes, state);
+            }
+        } else {
+            for (i, arg) in args.iter().enumerate() {
+                let field = &variant_fields[i];
+                let actual = self.consume_owned_template(arg, &field.ty, scopes, state);
+                let expected_ty = self.resolve_infer(&field.ty);
+                if let Some(actual) = actual {
+                    if !self.has_infer(&expected_ty)
+                        && self.is_known_type(&expected_ty)
+                        && actual != expected_ty
+                    {
+                        self.push_error(
+                            expr_span(arg),
+                            format!(
+                                "argument {} of variant '{}' expects {}, found {}",
+                                i + 1,
+                                variant_name,
+                                expected_ty,
+                                actual
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        let resolved_args: Vec<Type> = type_args.iter().map(|a| self.resolve_infer(a)).collect();
+        if !info.type_params.is_empty()
+            && resolved_args.iter().any(|a| self.has_infer(a))
+            && !template_from_expected
+        {
+            if let Some(param) = self.unresolved_param_name(&info.type_params, &resolved_args) {
+                self.push_error(
+                    call_span,
+                    format!(
+                        "cannot infer type parameter '{}' for type '{}'",
+                        param, enum_name
+                    ),
+                );
+            }
+            return None;
+        }
+        if inferred_here && !resolved_args.iter().any(|a| self.has_infer(a)) {
+            self.validate_type_arg_bounds(enum_name, &resolved_args, call_span);
+        }
+        Some(make_type(enum_name, resolved_args))
+    }
+
+    fn name_is_bound_interface_method(&self, name: &str) -> bool {
+        for info in self.type_env.params.values() {
+            for bound in &info.bounds {
+                if bound == "Copyable" {
+                    continue;
+                }
+                if let Some(interface) = self.interfaces.get(bound) {
+                    if interface.methods.iter().any(|m| m.name == name) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn check_method_call(
@@ -1818,14 +3153,51 @@ impl Checker {
         method_span: Span,
         args: &[Expr],
         span: Span,
+        expected: Option<&Type>,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         state: &mut MoveState,
     ) -> Option<Type> {
+        let mut prechecked_receiver: Option<Type> = None;
+        let recv_ty = if let Some((_, recv_info)) = self.place_of_expr(receiver, None, scopes) {
+            Some(recv_info.ty)
+        } else if !self.type_env.params.is_empty() {
+            let ty = self.check_expr(receiver, None, scopes, state);
+            prechecked_receiver = ty.clone();
+            ty
+        } else {
+            None
+        };
+        if let Some(ty) = &recv_ty {
+            if let Some(sig) = self.constrained_method_sig(ty, method, method_span) {
+                let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+                arg_refs.push(receiver);
+                arg_refs.extend(args.iter());
+                return self.check_user_call(
+                    method,
+                    &sig,
+                    &arg_refs,
+                    span,
+                    expected,
+                    scopes,
+                    state,
+                    prechecked_receiver.as_ref(),
+                );
+            }
+        }
         if let Some(sig) = self.functions.get(method).cloned() {
             let mut arg_refs: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
             arg_refs.push(receiver);
             arg_refs.extend(args.iter());
-            return self.check_user_call(method, &sig, &arg_refs, span, scopes, state);
+            return self.check_user_call(
+                method,
+                &sig,
+                &arg_refs,
+                span,
+                expected,
+                scopes,
+                state,
+                prechecked_receiver.as_ref(),
+            );
         }
         if builtins::lookup(method).is_some() {
             self.push_error(
@@ -1835,11 +3207,269 @@ impl Checker {
         } else {
             self.push_error(method_span, format!("undefined function '{}'", method));
         }
-        let _ = self.check_expr(receiver, None, scopes, state);
+        if prechecked_receiver.is_none() {
+            let _ = self.check_expr(receiver, None, scopes, state);
+        }
         for arg in args {
             let _ = self.check_expr(arg, None, scopes, state);
         }
         None
+    }
+
+    fn check_call_conventions_no_types(
+        &mut self,
+        name: &str,
+        params: &[ParamSig],
+        args: &[&Expr],
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+    ) {
+        let places: Vec<Option<(PlaceKey, VarInfo)>> = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| self.place_of_expr(arg, Some(&params[i].ty), scopes))
+            .collect();
+        let mut conflicted: HashSet<usize> = HashSet::new();
+        for i in 0..args.len() {
+            let Some((pi, _)) = &places[i] else {
+                continue;
+            };
+            for j in 0..i {
+                let Some((pj, _)) = &places[j] else {
+                    continue;
+                };
+                if pi.var == pj.var
+                    && (prefix_of(&pj.path, &pi.path) || prefix_of(&pi.path, &pj.path))
+                    && (params[i].convention != ParamConvention::ReadOnly
+                        || params[j].convention != ParamConvention::ReadOnly)
+                {
+                    let conflict_place = if params[i].convention != ParamConvention::ReadOnly {
+                        pi
+                    } else {
+                        pj
+                    };
+                    self.push_error(
+                        expr_span(args[i]),
+                        format!(
+                            "conflicting arguments for place '{}' in call to '{}'",
+                            conflict_place.display(),
+                            name
+                        ),
+                    );
+                    conflicted.insert(i);
+                    conflicted.insert(j);
+                    break;
+                }
+            }
+        }
+        let mut available_before: Vec<bool> = vec![false; args.len()];
+        let mut delayed_take_moves: Vec<usize> = Vec::new();
+        for i in 0..args.len() {
+            let convention = params[i].convention;
+            available_before[i] = places[i]
+                .as_ref()
+                .map(|(place, _)| self.place_unavailable_label(place, state).is_none())
+                .unwrap_or(false);
+            if convention == ParamConvention::Inout {
+                match &places[i] {
+                    None => self.push_error(
+                        expr_span(args[i]),
+                        format!(
+                            "inout argument {} of '{}' must be a mutable place",
+                            i + 1,
+                            name
+                        ),
+                    ),
+                    Some((place, info)) => match info.kind {
+                        VarKind::Const => self.push_error(
+                            expr_span(args[i]),
+                            format!("cannot pass const variable '{}' as inout", place.root),
+                        ),
+                        VarKind::ReadOnlyParam => self.push_error(
+                            expr_span(args[i]),
+                            format!("cannot pass read-only parameter '{}' as inout", place.root),
+                        ),
+                        VarKind::ReadOnlyBinding => self.push_error(
+                            expr_span(args[i]),
+                            format!("cannot pass read-only binding '{}' as inout", place.root),
+                        ),
+                        VarKind::Mutable | VarKind::InoutParam | VarKind::TakeParam => {}
+                    },
+                }
+            }
+            if convention == ParamConvention::Take {
+                if let Some((place, info)) = &places[i] {
+                    let conflicts_later = (i + 1..args.len()).any(|k| {
+                        places[k].as_ref().is_some_and(|(pk, _)| {
+                            place.var == pk.var
+                                && (prefix_of(&place.path, &pk.path)
+                                    || prefix_of(&pk.path, &place.path))
+                        })
+                    });
+                    if conflicts_later {
+                        delayed_take_moves.push(i);
+                    } else {
+                        self.move_place(place, info.kind, expr_span(args[i]), state);
+                    }
+                }
+            }
+        }
+        for i in delayed_take_moves {
+            if let Some((place, info)) = &places[i] {
+                self.move_place(place, info.kind, expr_span(args[i]), state);
+            }
+        }
+        for i in 0..args.len() {
+            if conflicted.contains(&i) || !available_before[i] {
+                continue;
+            }
+            let convention = params[i].convention;
+            if matches!(
+                convention,
+                ParamConvention::ReadOnly | ParamConvention::Inout
+            ) {
+                if let Some((place, _)) = &places[i] {
+                    if let Some(label) = self.place_unavailable_label(place, state) {
+                        self.push_error(
+                            expr_span(args[i]),
+                            format!("use of moved value '{}'", label),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn validate_call_bounds(&mut self, params: &[TypeParamDecl], args: &[Type], span: Span) {
+        for (p, arg) in params.iter().zip(args.iter()) {
+            for bound in &p.bounds {
+                if bound.name == "Copyable" {
+                    if !self.is_copyable(arg) {
+                        self.push_error(
+                            span,
+                            format!("type '{}' does not satisfy constraint 'Copyable'", arg),
+                        );
+                    }
+                } else if let Err(failure) = self.satisfies_interface_silent(arg, &bound.name, 0) {
+                    let message = self.satisfy_failure_message(arg, &bound.name, &failure);
+                    self.push_error(span, message);
+                }
+            }
+        }
+    }
+
+    fn check_generic_user_call(
+        &mut self,
+        name: &str,
+        sig: &FnSig,
+        args: &[&Expr],
+        span: Span,
+        expected: Option<&Type>,
+        scopes: &mut Vec<HashMap<String, VarInfo>>,
+        state: &mut MoveState,
+        prechecked_first: Option<&Type>,
+    ) -> Option<Type> {
+        if args.len() != sig.params.len() {
+            for (i, arg) in args.iter().enumerate() {
+                if i == 0 && prechecked_first.is_some() {
+                    continue;
+                }
+                let _ = self.check_expr(arg, None, scopes, state);
+            }
+            self.push_error(
+                span,
+                format!(
+                    "function '{}' expects {} arguments, got {}",
+                    name,
+                    sig.params.len(),
+                    args.len()
+                ),
+            );
+            return None;
+        }
+        let saved_subst = std::mem::take(&mut self.infer_subst);
+        let infer_args: Vec<Type> = sig.type_params.iter().map(|_| self.fresh_infer()).collect();
+        let map = self.subst_map_for(&sig.type_params, &infer_args);
+        let inst_params: Vec<ParamSig> = sig
+            .params
+            .iter()
+            .map(|p| ParamSig {
+                ty: subst_type(&p.ty, &map),
+                convention: p.convention,
+            })
+            .collect();
+        let inst_ret = subst_type(&sig.ret, &map);
+        if let Some(exp) = expected {
+            let _ = self.unify_types(&inst_ret, exp);
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let expected_param = self.resolve_infer(&inst_params[i].ty);
+            let actual = if i == 0 && prechecked_first.is_some() {
+                Some(prechecked_first.unwrap().clone())
+            } else {
+                self.check_expr(arg, Some(&expected_param), scopes, state)
+            };
+            if let Some(a) = &actual {
+                if self.has_infer(&expected_param) && !self.unify_types(&expected_param, a) {
+                    self.push_error(
+                        expr_span(arg),
+                        format!(
+                            "argument {} of '{}' expects {}, found {}",
+                            i + 1,
+                            name,
+                            sig.params[i].ty,
+                            a
+                        ),
+                    );
+                }
+                let expected_now = self.resolve_infer(&inst_params[i].ty);
+                if !self.has_infer(&expected_now)
+                    && self.is_known_type(&expected_now)
+                    && *a != expected_now
+                {
+                    self.push_error(
+                        expr_span(arg),
+                        format!(
+                            "argument {} of '{}' expects {}, found {}",
+                            i + 1,
+                            name,
+                            expected_now,
+                            a
+                        ),
+                    );
+                }
+            }
+        }
+        let resolved_args: Vec<Type> = infer_args.iter().map(|a| self.resolve_infer(a)).collect();
+        let mut unresolved = false;
+        for (p, arg) in sig.type_params.iter().zip(resolved_args.iter()) {
+            if self.has_infer(arg) {
+                self.push_error(
+                    span,
+                    format!(
+                        "cannot infer type parameter '{}' in call to '{}'",
+                        p.name, name
+                    ),
+                );
+                unresolved = true;
+            }
+        }
+        if unresolved {
+            self.infer_subst = saved_subst;
+            return None;
+        }
+        self.validate_call_bounds(&sig.type_params, &resolved_args, span);
+        let final_params: Vec<ParamSig> = inst_params
+            .iter()
+            .map(|p| ParamSig {
+                ty: self.resolve_infer(&p.ty),
+                convention: p.convention,
+            })
+            .collect();
+        let final_ret = self.resolve_infer(&inst_ret);
+        self.check_call_conventions_no_types(name, &final_params, args, scopes, state);
+        self.infer_subst = saved_subst;
+        Some(final_ret)
     }
 
     fn check_user_call(
@@ -1848,12 +3478,29 @@ impl Checker {
         sig: &FnSig,
         args: &[&Expr],
         span: Span,
+        expected: Option<&Type>,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         state: &mut MoveState,
+        prechecked_first: Option<&Type>,
     ) -> Option<Type> {
+        if !sig.type_params.is_empty() {
+            return self.check_generic_user_call(
+                name,
+                sig,
+                args,
+                span,
+                expected,
+                scopes,
+                state,
+                prechecked_first,
+            );
+        }
         if args.len() != sig.params.len() {
             for (i, arg) in args.iter().enumerate() {
                 let expected = sig.params.get(i).map(|p| &p.ty);
+                if i == 0 && prechecked_first.is_some() {
+                    continue;
+                }
                 let _ = self.check_expr(arg, expected, scopes, state);
             }
             self.push_error(
@@ -1914,7 +3561,11 @@ impl Checker {
                 .as_ref()
                 .map(|(place, _)| self.place_unavailable_label(place, state).is_none())
                 .unwrap_or(false);
-            let actual = self.check_expr(args[i], Some(expected), scopes, state);
+            let actual = if i == 0 && prechecked_first.is_some() {
+                Some(prechecked_first.unwrap().clone())
+            } else {
+                self.check_expr(args[i], Some(expected), scopes, state)
+            };
             if let Some(actual) = &actual {
                 if actual != expected {
                     self.push_error(
@@ -2012,10 +3663,15 @@ impl Checker {
         span: Span,
         scopes: &mut Vec<HashMap<String, VarInfo>>,
         state: &mut MoveState,
+        prechecked_first: Option<&Type>,
     ) -> Option<Type> {
         let mut arg_types = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
-            arg_types.push(self.check_expr(arg, sig.params.get(i), scopes, state));
+            if i == 0 && prechecked_first.is_some() {
+                arg_types.push(Some(prechecked_first.unwrap().clone()));
+            } else {
+                arg_types.push(self.check_expr(arg, sig.params.get(i), scopes, state));
+            }
         }
         if args.len() != sig.params.len() {
             self.push_error(
@@ -2047,53 +3703,107 @@ impl Checker {
         }
         Some(sig.ret.clone())
     }
+}
 
-    fn check_variant_args(
-        &mut self,
-        variant: &VariantDecl,
-        variant_name: &str,
-        enum_name: &str,
-        args: &[Expr],
-        call_span: Span,
-        scopes: &mut Vec<HashMap<String, VarInfo>>,
-        state: &mut MoveState,
-    ) -> Option<Type> {
-        let expected_count = variant.fields.len();
-        if args.len() != expected_count {
-            self.push_error(
-                call_span,
-                format!(
-                    "variant '{}' expects {} argument{}, got {}",
-                    variant_name,
-                    expected_count,
-                    plural_arguments(expected_count),
-                    args.len()
-                ),
-            );
-            for arg in args {
-                let _ = self.check_expr(arg, None, scopes, state);
-            }
-        } else {
-            for (i, arg) in args.iter().enumerate() {
-                let field = &variant.fields[i];
-                let actual = self.consume_owned(arg, Some(&field.ty), scopes, state);
-                if let Some(actual) = actual {
-                    if self.is_known_type(&field.ty) && actual != field.ty {
-                        self.push_error(
-                            expr_span(arg),
-                            format!(
-                                "argument {} of variant '{}' expects {}, found {}",
-                                i + 1,
-                                variant_name,
-                                field.ty,
-                                actual
-                            ),
-                        );
-                    }
-                }
+fn resolve_infer_with(ty: &Type, subst: &HashMap<u32, Type>) -> Type {
+    resolve_infer_depth(ty, subst, 0)
+}
+
+fn resolve_infer_depth(ty: &Type, subst: &HashMap<u32, Type>, depth: usize) -> Type {
+    if depth > 64 {
+        return ty.clone();
+    }
+    match ty {
+        Type::Infer(id) => {
+            if let Some(bound) = subst.get(id) {
+                resolve_infer_depth(bound, subst, depth + 1)
+            } else {
+                ty.clone()
             }
         }
-        Some(Type::Named(enum_name.to_string()))
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| resolve_infer_depth(a, subst, depth + 1))
+                .collect(),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn has_infer_type(ty: &Type) -> bool {
+    match ty {
+        Type::Infer(_) => true,
+        Type::Generic { args, .. } => args.iter().any(has_infer_type),
+        _ => false,
+    }
+}
+
+fn unify_types_with(template: &Type, actual: &Type, subst: &mut HashMap<u32, Type>) -> bool {
+    let t = resolve_infer_with(template, subst);
+    let a = resolve_infer_with(actual, subst);
+    match (&t, &a) {
+        (Type::Infer(id), Type::Infer(j)) if id == j => true,
+        (Type::Infer(id), Type::Infer(j)) => {
+            subst.insert(*id, Type::Infer(*j));
+            true
+        }
+        (Type::Infer(id), _) => {
+            subst.insert(*id, a);
+            true
+        }
+        (_, Type::Infer(id)) => {
+            subst.insert(*id, t);
+            true
+        }
+        (Type::Generic { name: n1, args: a1 }, Type::Generic { name: n2, args: a2 })
+            if n1 == n2 && a1.len() == a2.len() =>
+        {
+            a1.iter()
+                .zip(a2.iter())
+                .all(|(x, y)| unify_types_with(x, y, subst))
+        }
+        (Type::Named(n1), Type::Named(n2)) => n1 == n2,
+        (Type::Int, Type::Int)
+        | (Type::Bool, Type::Bool)
+        | (Type::String, Type::String)
+        | (Type::Void, Type::Void)
+        | (Type::SelfType, Type::SelfType) => true,
+        _ => false,
+    }
+}
+
+fn subst_type(ty: &Type, map: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::Named(name) => map.get(name).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_type(a, map)).collect(),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn subst_self(ty: &Type, self_ty: &Type) -> Type {
+    match ty {
+        Type::SelfType => self_ty.clone(),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_self(a, self_ty)).collect(),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn make_type(name: &str, args: Vec<Type>) -> Type {
+    if args.is_empty() {
+        Type::Named(name.to_string())
+    } else {
+        Type::Generic {
+            name: name.to_string(),
+            args,
+        }
     }
 }
 
@@ -2153,6 +3863,19 @@ fn expr_span(expr: &Expr) -> Span {
     }
 }
 
+fn operator_interface(op: BinaryOp) -> Option<(&'static str, &'static str)> {
+    match op {
+        BinaryOp::Add => Some(("Add", "add")),
+        BinaryOp::Sub => Some(("Sub", "sub")),
+        BinaryOp::Mul => Some(("Mul", "mul")),
+        BinaryOp::Div => Some(("Div", "div")),
+        BinaryOp::Rem => Some(("Rem", "rem")),
+        BinaryOp::Eq | BinaryOp::Ne => Some(("Equatable", "equal")),
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => Some(("Ordered", "less")),
+        BinaryOp::And | BinaryOp::Or => None,
+    }
+}
+
 fn binary_symbol(op: BinaryOp) -> &'static str {
     match op {
         BinaryOp::Add => "+",
@@ -2186,6 +3909,7 @@ mod tests {
             Ok(program) => program,
             Err(d) => return vec![d.message],
         };
+        let program = crate::prelude::merge(program);
         match check(&program) {
             Ok(()) => Vec::new(),
             Err(diags) => diags.into_iter().map(|d| d.message).collect(),
@@ -2330,6 +4054,7 @@ mod tests {
     fn diag_positions(src: &str) -> Vec<(usize, usize, String)> {
         let tokens = lex(src).unwrap();
         let program = parse(&tokens).unwrap();
+        let program = crate::prelude::merge(program);
         match check(&program) {
             Ok(()) => Vec::new(),
             Err(diags) => diags
@@ -3147,5 +4872,368 @@ mod tests {
             vec!["use of moved value 'b'"]
         );
         ok("struct A { int x; } void drop(inout A a) {} struct B { A a; int tag; } void drop(inout B b) {} A make() { return A { 2 }; } int main() { B b = B { A { 1 }, 2 }; b.a = make(); return 0; }");
+    }
+
+    #[test]
+    fn checks_m3_generic_declarations_and_prelude() {
+        ok("struct Box<T> { T value; } enum Maybe<T> { Just(T value), Nothing } struct Pair<A, B> { A first; B second; } int f() { Box<int> b = Box { value = 1 }; Maybe<bool> m = Nothing; Pair<int, string> p = { 1, \"x\" }; return b.value; }");
+        ok("struct Box<T> { T value; } int f() { Box b = { value = 1 }; return b.value; }");
+        ok("struct Box<T> { T value; } int f() { Box<int> b = Box { value = 7 }; Box<Box<int>> n = Box { value = b }; return n.value.value; }");
+        assert_eq!(
+            errs("struct Box<T> { T value; } struct Box<U> {}"),
+            vec!["duplicate type 'Box'"]
+        );
+        assert_eq!(
+            errs("struct Box<T, T> { T value; }"),
+            vec!["duplicate type parameter 'T'"]
+        );
+        assert_eq!(
+            errs("struct Box<T: Nope> { T value; }"),
+            vec!["unknown interface 'Nope'"]
+        );
+        assert_eq!(
+            errs("struct Box<T: Ordered + Ordered> { T value; }"),
+            vec!["duplicate constraint 'Ordered' on type parameter 'T'"]
+        );
+        assert_eq!(
+            errs("struct Box<T> { T value; } int f() { Box<int, bool> b = Box { value = 1 }; return 0; }"),
+            vec!["type 'Box' expects 1 type argument, got 2"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } int f() { Point<int> p = Point { 1 }; return 0; }"),
+            vec!["type 'Point' takes no type arguments"]
+        );
+        assert_eq!(
+            errs("struct Box<T> { T value; } int f(Box<int, bool> b) { return 0; }"),
+            vec!["type 'Box' expects 1 type argument, got 2"]
+        );
+        assert_eq!(
+            errs("struct Box<T> { T value; } int f() { Box<int> b = Box { value = true }; return 0; }"),
+            vec!["field 'value' of struct 'Box' expects int, found bool"]
+        );
+        assert_eq!(
+            errs("struct Box<T> { T value; } int f() { Box b = { value = 1 }; return b.value; }"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            errs("struct Option { int x; }"),
+            vec!["duplicate type 'Option'"]
+        );
+        ok("int f() { Option<int> x = None; Option<int> y = Some(3); Result<int, string> r = Ok(1); Result<int, string> e = Error(\"e\"); return 0; }");
+        assert_eq!(
+            errs("int f() { Option<int> x = Some(true); return 0; }"),
+            vec!["argument 1 of variant 'Some' expects int, found bool"]
+        );
+    }
+
+    #[test]
+    fn validates_m3_interfaces_and_self() {
+        ok("interface MyLess { bool less(Self a, Self b); } struct Point { int x; } bool less(Point a, Point b) { return a.x < b.x; }");
+        ok("interface Nested { Option<Self> wrap(Self x); }");
+        assert_eq!(
+            errs("interface Ordered { bool less(Self a, Self b); }"),
+            vec!["duplicate interface 'Ordered'"]
+        );
+        assert_eq!(
+            errs("interface Copyable { bool equal(Self a, Self b); }"),
+            vec!["interface 'Copyable' is a built-in marker and cannot be declared"]
+        );
+        assert_eq!(
+            errs("interface I { int m(Self a); int m(Self b); }"),
+            vec!["duplicate method 'm' in interface 'I'"]
+        );
+        assert_eq!(
+            errs("interface I { int m(Self a, Self a); }"),
+            vec!["duplicate parameter 'a'"]
+        );
+        assert_eq!(
+            errs("interface I { Nope m(Self a); }"),
+            vec!["unknown type 'Nope'"]
+        );
+        assert_eq!(
+            errs("interface I { void m(void a); }"),
+            vec!["type 'void' is only allowed as a return type"]
+        );
+        assert_eq!(
+            errs("struct S { Self x; }"),
+            vec!["'Self' is only allowed inside an interface"]
+        );
+        assert_eq!(
+            errs("int f(Self x) { return 0; }"),
+            vec!["'Self' is only allowed inside an interface"]
+        );
+    }
+
+    #[test]
+    fn checks_m3_copyability_and_moves_through_type_params() {
+        ok("struct Box<T> { T value; } struct P { int x; } int f() { Box<int> b = Box { value = 1 }; Box<int> c = b; return c.value + b.value; }");
+        ok("struct Box<T> { T value; } struct F { int x; } void drop(inout F f) {} int f() { Box<F> b = Box { value = F { 1 } }; return 0; }");
+        assert_eq!(
+            errs("struct Box<T> { T value; } void copy_box<T>(Box<T> b) { Box<T> c = b; }"),
+            vec!["cannot copy value of type 'Box<T>' without 'Copyable' constraint"]
+        );
+        ok("struct Box<T> { T value; } void copy_box<T: Copyable>(Box<T> b) { Box<T> c = b; }");
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} struct Box<T> { T value; } int f(Box<F> b) { Box<F> c = b; return 0; }"),
+            vec!["cannot move out of read-only parameter 'b'"]
+        );
+        ok("T id<T: Copyable>(T a) { return a; }");
+        assert_eq!(
+            errs("T bad<T>(T a) { return a; }"),
+            vec!["cannot copy value of type 'T' without 'Copyable' constraint"]
+        );
+        ok("T ok<T>(take T a) { return a; }");
+        ok("void consume<T>(take T x) {} void modify<T>(inout T x) {}");
+        ok("enum Maybe<T> { Just(T value), Nothing } int f<T>(take Maybe<T> x) { switch x { case Just(take v): return 0; case Nothing: return 1; } }");
+        assert_eq!(
+            errs("enum Maybe<T> { Just(T value), Nothing } int f<T>(Maybe<T> x) { switch x { case Just(v): v = v; return 0; case Nothing: return 1; } }"),
+            vec![
+                "cannot assign to read-only binding 'v'",
+                "cannot copy value of type 'T' without 'Copyable' constraint"
+            ]
+        );
+        ok("enum Maybe<T> { Just(T value), Nothing } int f<T: Copyable>(Maybe<T> x) { switch x { case Just(v): v = v; return 0; case Nothing: return 1; } }");
+        assert_eq!(
+            errs("enum Maybe<T> { Just(T value), Nothing } int f<T>(take Maybe<T> x) { switch x { case Just(take v): return 0; case Nothing: return 1; } }"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            errs("enum Maybe<T> { Just(T value), Nothing } int f() { Maybe<int> m = Nothing; Maybe<int> n = m; return 0; }"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} enum Maybe<T> { Just(T value), Nothing } int f() { Maybe<F> m = Nothing; Maybe<F> n = m; return 0; }"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn rejects_m3_generic_cycles_and_drop_declarations() {
+        assert_eq!(
+            errs("struct Loop<T> { Loop<T> inner; }"),
+            vec!["type 'Loop' has infinite size"]
+        );
+        assert_eq!(
+            errs("struct Box<T> { T value; } struct A<T> { B<Box<T>> b; } struct B<T> { A<T> a; }"),
+            vec!["type 'A' has infinite size", "type 'B' has infinite size"]
+        );
+        assert_eq!(
+            errs("struct Box<T> { T value; } void drop<T>(inout Box<T> b) {}"),
+            vec!["drop cannot be generic"]
+        );
+        assert_eq!(
+            errs("struct Box<T> { T value; } void drop(inout Box<T> b) {}"),
+            vec!["drop parameter type must be a non-generic struct or enum"]
+        );
+        assert_eq!(
+            errs("struct Box<T> { T value; } void drop(inout Box<int> b) {}"),
+            vec!["drop parameter type must be a non-generic struct or enum"]
+        );
+    }
+
+    #[test]
+    fn checks_m3_prelude_patterns_and_exhaustiveness() {
+        ok("int f(Option<int> x) { switch x { case Some(v): return v; case None: return 0; } }");
+        assert_eq!(
+            errs("void f(Option<int> x) { switch x { case Some(v): print_int(v); } }"),
+            vec!["non-exhaustive switch: missing variant 'None'"]
+        );
+        ok("int f(Result<int, string> r) { switch r { case Ok(v): return v; case Error(e): return 0; } }");
+        ok("string f(Option<int> x) { if x is Some(v) { print_int(v); } else { println(); } return \"\"; }");
+        assert_eq!(
+            errs("int f<T>(take Option<T> x) { switch x { case Some(take v): return 0; case None: return 1; } }"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn m3_generic_diagnostics_report_exact_spans() {
+        let src = "// αβγ\r\nstruct Box<T> {\r\n    T value;\r\n}\r\nint main() {\r\n    Box<int, bool> b = Box { value = 1 };\r\n    return 0;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                6,
+                5,
+                "type 'Box' expects 1 type argument, got 2".to_string()
+            )]
+        );
+        let src = "// αβγ\r\nT bad<T>(T a) {\r\n    return a;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                3,
+                12,
+                "cannot copy value of type 'T' without 'Copyable' constraint".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn checks_m3_generic_calls_and_inference() {
+        ok("struct Point { int x; int y; } bool less(Point a, Point b) { if (a.x != b.x) { return a.x < b.x; } return a.y < b.y; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int f() { print_int(max(3, 7)); Point p = { 1, 2 }; Point q = { 1, 3 }; Point m = max(p, q); int x = max(3, 7); return m.x + x; }");
+        ok("struct Box<T> { T value; } int f() { Box<int> b = Box { value = 1 }; Box c = { value = 2 }; Box d = Box { value = 3 }; Box<Box<int>> n = Box { value = b }; return b.value + c.value + d.value + n.value.value; }");
+        ok("int f() { Option<int> x = Some(3); Option<int> n = None; Option<int> q = Option.Some(4); Result<int, string> r = Ok(1); Result<int, string> e = Error(\"e\"); Result<int, string> qr = Result.Ok(5); return 0; }");
+        ok("T id<T>(take T x) { return x; } int f() { int x = id(3); return x; }");
+        ok("Option<T> none<T: Copyable>() { return None; } int f() { Option<int> x = none(); return 0; }");
+        ok("Option<int> some() { return Option.Some(3); }");
+        assert_eq!(
+            errs("void f<T: Copyable>() {} int main() { f(); return 0; }"),
+            vec!["cannot infer type parameter 'T' in call to 'f'"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } bool less(Point a, Point b) { return a.x < b.x; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int main() { print_int(max(1, true)); return 0; }"),
+            vec!["argument 2 of 'max' expects int, found bool"]
+        );
+        assert_eq!(
+            errs("T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int main() { int x = max(1); return 0; }"),
+            vec!["function 'max' expects 2 arguments, got 1"]
+        );
+        assert_eq!(
+            errs("int f() { return Option.None; }"),
+            vec!["cannot infer type parameter 'T' for type 'Option'"]
+        );
+    }
+
+    #[test]
+    fn checks_m3_constraints_and_structural_witnesses() {
+        let base = "struct Point { int x; } bool less(Point a, Point b) { return a.x < b.x; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } ";
+        ok(&format!(
+            "{}Point f() {{ Point p = {{ 1 }}; Point q = {{ 2 }}; return max(p, q); }}",
+            base
+        ));
+        assert_eq!(
+            errs("struct Point { int x; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int f() { Point p = { 1 }; Point q = { 2 }; Point m = max(p, q); return m.x; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': no matching function 'less'"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } int less(Point a, Point b) { return 0; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int f() { Point p = { 1 }; Point q = { 2 }; Point m = max(p, q); return m.x; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': function 'less' has the wrong signature"]
+        );
+        assert_eq!(
+            errs("struct F { int x; } void drop(inout F f) {} T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int f() { F a = { 1 }; F b = { 2 }; F m = max(a, b); return m.x; }"),
+            vec![
+                "type 'F' does not satisfy interface 'Ordered': no matching function 'less'",
+                "type 'F' does not satisfy constraint 'Copyable'"
+            ]
+        );
+        ok("struct Point { int x; } bool less(Point a, Point b) { return a.x < b.x; } bool check<T: Ordered>(T a, T b) { return a.less(b); } bool check2<T: Ordered>(T a, T b) { return less(a, b); }");
+        ok("struct Point { int x; } bool equal(Point a, Point b) { return a.x == b.x; } bool same<T: Equatable>(T a, T b) { return a == b; } bool same2<T: Equatable>(T a, T b) { return a.equal(b); }");
+        ok("struct Point { int x; } Point add(Point a, Point b) { return Point { a.x + b.x }; } T sum<T: Add + Copyable>(T a, T b) { return a + b; }");
+        assert_eq!(
+            errs("void bad<T>(T a, T b) { if (a < b) { } }"),
+            vec!["operator '<' on T requires 'T: Ordered'"]
+        );
+        assert_eq!(
+            errs("void bad<T>(T a, T b) { if (a == b) { } }"),
+            vec!["operator '==' on T requires 'T: Equatable'"]
+        );
+        assert_eq!(
+            errs("void bad<T>(T a, T b) { T c = a + b; }"),
+            vec!["operator '+' on T requires 'T: Add'"]
+        );
+        ok("struct Box<T> { T value; } bool less<T: Ordered>(Box<T> a, Box<T> b) { return a.value < b.value; } T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } int f() { Box<int> a = Box { value = 1 }; Box<int> b = Box { value = 2 }; Box<int> m = max(a, b); return m.value; }");
+        ok("T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } T max2<T: Ordered + Copyable>(T a, T b) { return max(a, b); }");
+        assert_eq!(
+            errs("T max<T: Ordered + Copyable>(T a, T b) { if (a < b) { return b; } return a; } T max2<T: Ordered>(T a, T b) { return max(a, b); }"),
+            vec!["type 'T' does not satisfy constraint 'Copyable'"]
+        );
+        ok("struct Sorted<T: Ordered> { T value; } struct Point { int x; } bool less(Point a, Point b) { return a.x < b.x; } int f() { Sorted<int> a = Sorted { value = 1 }; Sorted<Point> b = Sorted { value = Point { 2 } }; return a.value; }");
+        assert_eq!(
+            errs("struct Sorted<T: Ordered> { T value; } struct Point { int x; } int f() { Sorted<Point> b = Sorted { value = Point { 2 } }; return 0; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': no matching function 'less'"]
+        );
+        assert_eq!(
+            errs("struct Boxed<T: Copyable> { T value; } struct F { int x; } void drop(inout F f) {} int f() { Boxed<F> b = Boxed { value = F { 1 } }; return 0; }"),
+            vec!["type 'F' does not satisfy constraint 'Copyable'"]
+        );
+    }
+
+    #[test]
+    fn checks_m3_operator_overloading() {
+        let point = "struct Point { int x; int y; } bool equal(Point a, Point b) { return a.x == b.x && a.y == b.y; } bool less(Point a, Point b) { if (a.x != b.x) { return a.x < b.x; } return a.y < b.y; } Point add(Point a, Point b) { return Point { a.x + b.x, a.y + b.y }; } Point sub(Point a, Point b) { return Point { a.x - b.x, a.y - b.y }; } Point mul(Point a, Point b) { return Point { a.x * b.x, a.y * b.y }; } Point div(Point a, Point b) { return Point { a.x / b.x, a.y / b.y }; } Point rem(Point a, Point b) { return Point { a.x % b.x, a.y % b.y }; } ";
+        ok(&format!("{}int f(Point p, Point q) {{ bool a = p == q; bool b = p != q; bool c = p < q; bool d = p <= q; bool e = p > q; bool g = p >= q; Point r = p + q; Point s = p - q; Point t = p * q; Point u = p / q; Point v = p % q; return 0; }}", point));
+        assert_eq!(
+            errs("struct Point { int x; } int f(Point p, Point q) { bool b = p == q; return 0; }"),
+            vec!["cannot apply '==' to Point and Point"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } int f(Point p, Point q) { bool b = p < q; return 0; }"),
+            vec!["cannot apply '<' to Point and Point"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } int f(Point p, Point q) { Point r = p + q; return 0; }"),
+            vec!["cannot apply '+' to Point and Point"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } int equal(Point a, Point b) { return 0; } int f(Point p, Point q) { bool b = p == q; return 0; }"),
+            vec!["cannot apply '==' to Point and Point: type 'Point' does not satisfy interface 'Equatable': function 'equal' has the wrong signature"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } bool equal(Point a, Point b) { return a.x == b.x; } int f(Point p) { bool b = p == 1; return 0; }"),
+            vec!["cannot apply '==' to Point and int"]
+        );
+        assert_eq!(
+            errs("int f(string a, string b) { return a < b; }"),
+            vec!["cannot apply '<' to string and string"]
+        );
+    }
+
+    #[test]
+    fn rejects_m3_inferred_generic_bound_violations() {
+        assert_eq!(
+            errs("struct Point { int x; } struct Sorted<T: Ordered> { T value; } int main() { Sorted s = { value = Point { 1 } }; return 0; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': no matching function 'less'"]
+        );
+        assert_eq!(
+            errs("struct File { int id; } void drop(inout File f) {} struct Box<T: Copyable> { T value; } int main() { Box b = { value = File { 1 } }; return 0; }"),
+            vec!["type 'File' does not satisfy constraint 'Copyable'"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } enum Sorted<T: Ordered> { One(T value), Zero } int main() { Sorted.One(Point { 1 }); return 0; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': no matching function 'less'"]
+        );
+        assert_eq!(
+            errs("struct Point { int x; } enum Sorted<T: Ordered> { One(T value), Zero } int main() { Sorted s = One(Point { 1 }); return 0; }"),
+            vec!["type 'Point' does not satisfy interface 'Ordered': no matching function 'less'"]
+        );
+    }
+
+    #[test]
+    fn handles_m3_phantom_parameters_in_layout_cycles() {
+        ok("struct Phantom<T> { int x; } struct Node { Phantom<Node> p; }");
+        ok("struct Phantom<T> { int x; } struct A { Phantom<B> p; } struct B { A a; }");
+        ok("struct Phantom<T> { int x; } struct Wrap<T> { T value; } struct Node { Wrap<Phantom<Node>> w; }");
+        assert_eq!(
+            errs("struct Wrap<T> { T value; } struct Node { Wrap<Node> w; }"),
+            vec!["type 'Node' has infinite size"]
+        );
+        assert_eq!(
+            errs("struct Wrap<T> { T value; } struct A { Wrap<B> w; } struct B { A a; }"),
+            vec!["type 'A' has infinite size", "type 'B' has infinite size"]
+        );
+    }
+
+    #[test]
+    fn checks_m3_constrained_calls_on_temporary_receivers() {
+        ok("T pass<T: Ordered>(take T x) { return x; } bool check<T: Ordered>(take T a, take T b) { return pass(a).less(b); }");
+        ok("T pass<T: Ordered>(take T x) { return x; } bool check<T: Ordered>(take T a, take T b) { return less(pass(a), b); }");
+    }
+
+    #[test]
+    fn m3_call_and_operator_diagnostics_report_exact_spans() {
+        let src = "// αβγ\r\nvoid f<T: Copyable>() {}\r\nint main() {\r\n    f();\r\n    return 0;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(
+                4,
+                5,
+                "cannot infer type parameter 'T' in call to 'f'".to_string()
+            )]
+        );
+        let src = "// αβγ\r\nstruct Point { int x; }\r\nint main() {\r\n    Point p = { 1 };\r\n    bool b = p < p;\r\n    return 0;\r\n}\r\n";
+        assert_eq!(
+            diag_positions(src),
+            vec![(5, 14, "cannot apply '<' to Point and Point".to_string())]
+        );
     }
 }

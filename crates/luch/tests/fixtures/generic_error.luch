@@ -1,0 +1,7 @@
+// generic inference fixture
+void f<T: Copyable>() {}
+
+int main() {
+    f();
+    return 0;
+}

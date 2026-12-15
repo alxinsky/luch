@@ -6,6 +6,7 @@ pub mod diag;
 pub mod interp;
 pub mod lexer;
 pub mod parser;
+pub mod prelude;
 pub mod span;
 
 use ast::Program;
@@ -20,6 +21,7 @@ pub fn parse_source(src: &str) -> Result<Program, Diagnostic> {
 
 pub fn check_source(src: &str) -> Result<Program, Vec<Diagnostic>> {
     let program = parse_source(src).map_err(|d| vec![d])?;
+    let program = prelude::merge(program);
     check::check(&program)?;
     Ok(program)
 }

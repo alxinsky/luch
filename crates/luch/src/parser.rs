@@ -12,14 +12,20 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Diagnostic> {
     };
     let mut types = Vec::new();
     let mut functions = Vec::new();
+    let mut interfaces = Vec::new();
     while !parser.at_eof() {
         match parser.at().kind {
             TokenKind::KwStruct => types.push(TypeDecl::Struct(parser.parse_struct()?)),
             TokenKind::KwEnum => types.push(TypeDecl::Enum(parser.parse_enum()?)),
+            TokenKind::KwInterface => interfaces.push(parser.parse_interface()?),
             _ => functions.push(parser.parse_function()?),
         }
     }
-    Ok(Program { types, functions })
+    Ok(Program {
+        types,
+        functions,
+        interfaces,
+    })
 }
 
 struct Parser<'a> {
@@ -108,19 +114,104 @@ impl<'a> Parser<'a> {
     fn is_local_decl_start(&self) -> bool {
         match &self.at().kind {
             TokenKind::KwInt | TokenKind::KwBool | TokenKind::KwString | TokenKind::KwVoid => true,
-            TokenKind::Ident(_) => matches!(self.peek_next_kind(), Some(TokenKind::Ident(_))),
+            TokenKind::Ident(_) => {
+                if matches!(self.peek_next_kind(), Some(TokenKind::Ident(_))) {
+                    return true;
+                }
+                self.generic_type_precedes_decl()
+            }
             _ => false,
         }
+    }
+
+    fn generic_type_precedes_decl(&self) -> bool {
+        if !matches!(
+            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+            Some(TokenKind::Lt)
+        ) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut i = self.pos + 1;
+        while let Some(tok) = self.tokens.get(i) {
+            match tok.kind {
+                TokenKind::Lt => depth += 1,
+                TokenKind::Gt => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return matches!(
+                            self.tokens.get(i + 1).map(|t| &t.kind),
+                            Some(TokenKind::Ident(_))
+                        ) && matches!(
+                            self.tokens.get(i + 2).map(|t| &t.kind),
+                            Some(TokenKind::Eq)
+                        );
+                    }
+                }
+                TokenKind::Eof
+                | TokenKind::Semicolon
+                | TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::LtEq
+                | TokenKind::GtEq => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
     }
 
     fn parse_type(&mut self) -> Result<(Type, Span), Diagnostic> {
         let start = self.at().span.start;
         let ty = match &self.at().kind {
-            TokenKind::KwInt => Type::Int,
-            TokenKind::KwBool => Type::Bool,
-            TokenKind::KwString => Type::String,
-            TokenKind::KwVoid => Type::Void,
-            TokenKind::Ident(name) => Type::Named(name.clone()),
+            TokenKind::KwInt => {
+                self.advance();
+                Type::Int
+            }
+            TokenKind::KwBool => {
+                self.advance();
+                Type::Bool
+            }
+            TokenKind::KwString => {
+                self.advance();
+                Type::String
+            }
+            TokenKind::KwVoid => {
+                self.advance();
+                Type::Void
+            }
+            TokenKind::Ident(name) => {
+                let name = name.clone();
+                self.advance();
+                if name == "Self" {
+                    Type::SelfType
+                } else if self.eat(TokenKind::Lt) {
+                    if self.check(TokenKind::Gt) {
+                        return Err(self.here_error(format!(
+                            "expected type, found {}",
+                            describe(&self.at().kind)
+                        )));
+                    }
+                    let mut args = Vec::new();
+                    loop {
+                        let (arg, _) = self.parse_type()?;
+                        args.push(arg);
+                        if self.eat(TokenKind::Comma) {
+                            if self.check(TokenKind::Gt) {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    self.expect(TokenKind::Gt, "'>'")?;
+                    Type::Generic { name, args }
+                } else {
+                    Type::Named(name)
+                }
+            }
             _ => {
                 return Err(self.here_error(format!(
                     "expected type, found {}",
@@ -128,13 +219,61 @@ impl<'a> Parser<'a> {
                 )))
             }
         };
-        let tok = self.advance();
-        Ok((ty, Span::new(start, tok.span.end)))
+        let end = self.prev_end;
+        Ok((ty, Span::new(start, end)))
+    }
+
+    fn parse_type_params(&mut self) -> Result<Vec<TypeParamDecl>, Diagnostic> {
+        if !self.eat(TokenKind::Lt) {
+            return Ok(Vec::new());
+        }
+        if self.check(TokenKind::Gt) {
+            return Err(self.here_error(format!(
+                "expected type parameter name, found {}",
+                describe(&self.at().kind)
+            )));
+        }
+        let mut params = Vec::new();
+        loop {
+            let start = self.at().span.start;
+            let (name, name_tok) = self.expect_ident("type parameter name")?;
+            let mut bounds = Vec::new();
+            if self.eat(TokenKind::Colon) {
+                loop {
+                    let (bound, bound_tok) = self.expect_ident("interface name")?;
+                    bounds.push(TypeParamBound {
+                        name: bound,
+                        span: bound_tok.span,
+                    });
+                    if self.eat(TokenKind::Plus) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            let end = self.prev_end;
+            params.push(TypeParamDecl {
+                name,
+                name_span: name_tok.span,
+                bounds,
+                span: Span::new(start, end),
+            });
+            if self.eat(TokenKind::Comma) {
+                if self.check(TokenKind::Gt) {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.expect(TokenKind::Gt, "'>'")?;
+        Ok(params)
     }
 
     fn parse_struct(&mut self) -> Result<StructDecl, Diagnostic> {
         let start = self.expect(TokenKind::KwStruct, "'struct'")?.span.start;
         let (name, name_tok) = self.expect_ident("struct name")?;
+        let type_params = self.parse_type_params()?;
         self.expect(TokenKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
         while !self.check(TokenKind::RBrace) && !self.at_eof() {
@@ -160,6 +299,7 @@ impl<'a> Parser<'a> {
         Ok(StructDecl {
             name,
             name_span: name_tok.span,
+            type_params,
             fields,
             span: Span::new(start, end),
         })
@@ -168,6 +308,7 @@ impl<'a> Parser<'a> {
     fn parse_enum(&mut self) -> Result<EnumDecl, Diagnostic> {
         let start = self.expect(TokenKind::KwEnum, "'enum'")?.span.start;
         let (name, name_tok) = self.expect_ident("enum name")?;
+        let type_params = self.parse_type_params()?;
         self.expect(TokenKind::LBrace, "'{'")?;
         let mut variants = Vec::new();
         while !self.check(TokenKind::RBrace) && !self.at_eof() {
@@ -218,9 +359,78 @@ impl<'a> Parser<'a> {
         Ok(EnumDecl {
             name,
             name_span: name_tok.span,
+            type_params,
             variants,
             span: Span::new(start, end),
         })
+    }
+
+    fn parse_interface(&mut self) -> Result<InterfaceDecl, Diagnostic> {
+        let start = self
+            .expect(TokenKind::KwInterface, "'interface'")?
+            .span
+            .start;
+        let (name, name_tok) = self.expect_ident("interface name")?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut methods = Vec::new();
+        while !self.check(TokenKind::RBrace) && !self.at_eof() {
+            let mstart = self.at().span.start;
+            let (ret, ret_span) = self.parse_type()?;
+            let (mname, mname_tok) = self.expect_ident("method name")?;
+            let params = self.parse_param_list()?;
+            let semi = self.expect(TokenKind::Semicolon, "';'")?;
+            methods.push(InterfaceMethod {
+                name: mname,
+                name_span: mname_tok.span,
+                params,
+                ret,
+                ret_span,
+                span: Span::new(mstart, semi.span.end),
+            });
+        }
+        let end = self.expect(TokenKind::RBrace, "'}'")?.span.end;
+        Ok(InterfaceDecl {
+            name,
+            name_span: name_tok.span,
+            methods,
+            span: Span::new(start, end),
+        })
+    }
+
+    fn parse_param_list(&mut self) -> Result<Vec<Param>, Diagnostic> {
+        self.expect(TokenKind::LParen, "'('")?;
+        let mut params = Vec::new();
+        if !self.check(TokenKind::RParen) {
+            loop {
+                let pstart = self.at().span.start;
+                let convention = if self.eat(TokenKind::KwInout) {
+                    ParamConvention::Inout
+                } else if self.eat(TokenKind::KwTake) {
+                    ParamConvention::Take
+                } else {
+                    ParamConvention::ReadOnly
+                };
+                let (ty, ty_span) = self.parse_type()?;
+                let (pname, ntok) = self.expect_ident("parameter name")?;
+                params.push(Param {
+                    convention,
+                    ty,
+                    ty_span,
+                    name: pname,
+                    name_span: ntok.span,
+                    span: Span::new(pstart, ntok.span.end),
+                });
+                if self.eat(TokenKind::Comma) {
+                    if self.check(TokenKind::RParen) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "')'")?;
+        Ok(params)
     }
 
     fn parse_function(&mut self) -> Result<Function, Diagnostic> {
@@ -236,6 +446,7 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.here_error("expected function definition")),
         };
+        let type_params = self.parse_type_params()?;
         if !self.check(TokenKind::LParen) {
             return Err(self.here_error("expected function definition"));
         }
@@ -276,6 +487,7 @@ impl<'a> Parser<'a> {
         let span = Span::new(start, body.span.end);
         Ok(Function {
             name,
+            type_params,
             params,
             ret,
             ret_span,
@@ -958,6 +1170,7 @@ fn describe(kind: &TokenKind) -> &'static str {
         TokenKind::KwVoid => "'void'",
         TokenKind::KwStruct => "'struct'",
         TokenKind::KwEnum => "'enum'",
+        TokenKind::KwInterface => "'interface'",
         TokenKind::KwSwitch => "'switch'",
         TokenKind::KwCase => "'case'",
         TokenKind::KwDefault => "'default'",
@@ -1701,5 +1914,182 @@ mod tests {
 
         let program = parse_src("int main() { print_int(add(1, 2,),); return 0; }").unwrap();
         assert_eq!(program.functions[0].name, "main");
+    }
+
+    #[test]
+    fn parses_m3_generic_declarations_and_bounds() {
+        let program = parse_src(
+            "struct Box<T> { T value; } enum Option<T> { Some(T value), None } struct Pair<A, B,> { A first; B second; } T max<T: Ordered + Copyable,>(T a, T b) { return a; }",
+        )
+        .unwrap();
+        match &program.types[0] {
+            TypeDecl::Struct(s) => {
+                assert_eq!(s.name, "Box");
+                assert_eq!(s.type_params.len(), 1);
+                assert_eq!(s.type_params[0].name, "T");
+                assert_eq!(s.fields[0].ty, Type::Named("T".into()));
+            }
+            other => panic!("expected struct, got {:?}", other),
+        }
+        match &program.types[1] {
+            TypeDecl::Enum(e) => {
+                assert_eq!(e.name, "Option");
+                assert_eq!(e.type_params[0].name, "T");
+                assert_eq!(e.variants[0].fields[0].ty, Type::Named("T".into()));
+            }
+            other => panic!("expected enum, got {:?}", other),
+        }
+        match &program.types[2] {
+            TypeDecl::Struct(s) => {
+                let names: Vec<&str> = s.type_params.iter().map(|p| p.name.as_str()).collect();
+                assert_eq!(names, vec!["A", "B"]);
+            }
+            other => panic!("expected struct, got {:?}", other),
+        }
+        let f = &program.functions[0];
+        assert_eq!(f.type_params.len(), 1);
+        assert_eq!(f.type_params[0].name, "T");
+        let bounds: Vec<&str> = f.type_params[0]
+            .bounds
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect();
+        assert_eq!(bounds, vec!["Ordered", "Copyable"]);
+        assert_eq!(f.ret, Type::Named("T".into()));
+
+        let err = parse_src("struct Box<T:> { T value; }").unwrap_err();
+        assert!(
+            err.message.contains("expected interface name"),
+            "{}",
+            err.message
+        );
+        let err = parse_src("struct Box<,> { }").unwrap_err();
+        assert!(
+            err.message.contains("expected type parameter name"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn parses_m3_generic_type_arguments_and_disambiguates_comparisons() {
+        let src = "struct Box<T> { T value; } int f() { Box<Box<int>> b = Box { value = Box { value = 1 } }; bool c = 1 < 2; return 0; }";
+        let program = parse_src(src).unwrap();
+        let stmts = &program.functions[0].body.stmts;
+        match &stmts[0] {
+            Stmt::Let { ty, .. } => assert_eq!(
+                *ty,
+                Type::Generic {
+                    name: "Box".into(),
+                    args: vec![Type::Generic {
+                        name: "Box".into(),
+                        args: vec![Type::Int],
+                    }],
+                }
+            ),
+            other => panic!("expected let, got {:?}", other),
+        }
+        match &stmts[1] {
+            Stmt::Let { init, .. } => {
+                assert!(matches!(
+                    init,
+                    Expr::Binary {
+                        op: BinaryOp::Lt,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected let with comparison, got {:?}", other),
+        }
+        let err = parse_src(
+            "struct Box<T> { T value; } int f() { Box<int,> b = Box { value = 1 }; return 0; }",
+        )
+        .unwrap_or_else(|_| panic!("trailing comma in type args should parse"));
+        assert_eq!(err.types.len(), 1);
+        let err = parse_src(
+            "struct Box<T> { T value; } int f() { Box<> b = Box { value = 1 }; return 0; }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("expected type"), "{}", err.message);
+    }
+
+    #[test]
+    fn parses_m3_interfaces_and_self_type() {
+        let program = parse_src(
+            "interface Ordered { bool less(Self a, Self b); } interface P { void show(Self s); }",
+        )
+        .unwrap();
+        assert_eq!(program.interfaces.len(), 2);
+        let ordered = &program.interfaces[0];
+        assert_eq!(ordered.name, "Ordered");
+        assert_eq!(ordered.methods.len(), 1);
+        let less = &ordered.methods[0];
+        assert_eq!(less.name, "less");
+        assert_eq!(less.ret, Type::Bool);
+        assert_eq!(less.params.len(), 2);
+        assert_eq!(less.params[0].ty, Type::SelfType);
+        assert_eq!(less.params[1].ty, Type::SelfType);
+        let show = &program.interfaces[1].methods[0];
+        assert_eq!(show.ret, Type::Void);
+        assert_eq!(show.params[0].ty, Type::SelfType);
+
+        let err = parse_src("interface Bad { bool less(Self a, Self b) }").unwrap_err();
+        assert!(err.message.contains("expected ';'"), "{}", err.message);
+        let err = parse_src("interface Bad { bool less(Self a) { return true; } }").unwrap_err();
+        assert!(err.message.contains("expected ';'"), "{}", err.message);
+        let program = parse_src("int f(Self x) { return 0; }").unwrap();
+        assert_eq!(program.functions[0].params[0].ty, Type::SelfType);
+    }
+
+    #[test]
+    fn parses_m3_prelude_source() {
+        let program = crate::prelude::program();
+        let interfaces: Vec<&str> = program.interfaces.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            interfaces,
+            vec!["Equatable", "Ordered", "Add", "Sub", "Mul", "Div", "Rem"]
+        );
+        let structs_enums: Vec<String> = program
+            .types
+            .iter()
+            .map(|t| match t {
+                TypeDecl::Struct(s) => format!("struct {}", s.name),
+                TypeDecl::Enum(e) => {
+                    let variants: Vec<String> = e
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            let params: Vec<String> = v
+                                .fields
+                                .iter()
+                                .map(|f| format!("{} {}", f.ty, f.name))
+                                .collect();
+                            if params.is_empty() {
+                                v.name.clone()
+                            } else {
+                                format!("{}({})", v.name, params.join(", "))
+                            }
+                        })
+                        .collect();
+                    format!(
+                        "enum {}<{}> {{ {} }}",
+                        e.name,
+                        e.type_params
+                            .iter()
+                            .map(|p| p.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        variants.join(", ")
+                    )
+                }
+            })
+            .collect();
+        assert_eq!(
+            structs_enums,
+            vec![
+                "enum Option<T> { Some(T value), None }",
+                "enum Result<T, E> { Ok(T value), Error(E error) }",
+            ]
+        );
     }
 }
