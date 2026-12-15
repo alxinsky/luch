@@ -273,22 +273,29 @@ impl Checker {
                 if self.drops.contains_key(name) {
                     return false;
                 }
-                if self.structs.contains_key(name) {
-                    if let Some(s) = self.structs.get(name) {
-                        return s
-                            .fields
-                            .iter()
-                            .all(|f| self.is_copyable_inner(&f.ty, visiting));
+                if let Some(s) = self.structs.get(name) {
+                    if !visiting.insert(name.clone()) {
+                        return false;
                     }
+                    let ok = s
+                        .fields
+                        .iter()
+                        .all(|f| self.is_copyable_inner(&f.ty, visiting));
+                    visiting.remove(name);
+                    return ok;
                 }
                 if let Some(e) = self.enums.get(name) {
-                    return e.variants.iter().all(|v| {
+                    if !visiting.insert(name.clone()) {
+                        return false;
+                    }
+                    let ok = e.variants.iter().all(|v| {
                         v.fields
                             .iter()
                             .all(|f| self.is_copyable_inner(&f.ty, visiting))
                     });
+                    visiting.remove(name);
+                    return ok;
                 }
-                let _ = visiting;
                 false
             }
         }
@@ -563,18 +570,6 @@ impl Checker {
                         VarKind::Mutable | VarKind::InoutParam | VarKind::TakeParam => true,
                     },
                 };
-                if allowed {
-                    if let Some(info) = &root_info {
-                        if !target.fields.is_empty() {
-                            let key = PlaceKey {
-                                var: info.id,
-                                root: target.root.clone(),
-                                path: target.fields.iter().map(|f| f.name.clone()).collect(),
-                            };
-                            self.check_assign_ancestors(&key, *span, state);
-                        }
-                    }
-                }
                 let value_ty = self.consume_owned(value, target_ty.as_ref(), scopes, state);
                 if let (Some(info), Some(t), Some(expected)) =
                     (&root_info, value_ty, target_ty.as_ref())
@@ -587,7 +582,12 @@ impl Checker {
                         root: target.root.clone(),
                         path: target.fields.iter().map(|f| f.name.clone()).collect(),
                     };
-                    if allowed {
+                    let ancestors_ok = if allowed && !target.fields.is_empty() {
+                        self.check_assign_ancestors(&key, *span, state)
+                    } else {
+                        allowed
+                    };
+                    if ancestors_ok {
                         self.reinit_place(&key, state);
                     }
                 }
@@ -1239,13 +1239,12 @@ impl Checker {
         }
     }
 
-    fn check_place_available(&mut self, key: &PlaceKey, span: Span, state: &MoveState) -> bool {
+    fn place_unavailable_label(&self, key: &PlaceKey, state: &MoveState) -> Option<String> {
         for len in 0..=key.path.len() {
             let mut prefix = key.clone();
             prefix.path.truncate(len);
             if state.moved.contains(&prefix) {
-                self.push_error(span, format!("use of moved value '{}'", prefix.display()));
-                return false;
+                return Some(prefix.display());
             }
         }
         let has_descendant = state.moved.iter().any(|m| {
@@ -1254,10 +1253,18 @@ impl Checker {
                 && m.path[..key.path.len()] == key.path[..]
         });
         if has_descendant {
-            self.push_error(span, format!("use of moved value '{}'", key.display()));
-            return false;
+            return Some(key.display());
         }
-        true
+        None
+    }
+
+    fn check_place_available(&mut self, key: &PlaceKey, span: Span, state: &MoveState) -> bool {
+        if let Some(label) = self.place_unavailable_label(key, state) {
+            self.push_error(span, format!("use of moved value '{}'", label));
+            false
+        } else {
+            true
+        }
     }
 
     fn check_assign_ancestors(&mut self, key: &PlaceKey, span: Span, state: &MoveState) -> bool {
@@ -1865,6 +1872,7 @@ impl Checker {
             .enumerate()
             .map(|(i, arg)| self.place_of_expr(arg, Some(&sig.params[i].ty), scopes))
             .collect();
+        let mut conflicted: HashSet<usize> = HashSet::new();
         for i in 0..args.len() {
             let Some((pi, _)) = &places[i] else {
                 continue;
@@ -1891,13 +1899,21 @@ impl Checker {
                             name
                         ),
                     );
+                    conflicted.insert(i);
+                    conflicted.insert(j);
                     break;
                 }
             }
         }
+        let mut available_before: Vec<bool> = vec![false; args.len()];
+        let mut delayed_take_moves: Vec<usize> = Vec::new();
         for i in 0..args.len() {
             let expected = &sig.params[i].ty;
             let convention = sig.params[i].convention;
+            available_before[i] = places[i]
+                .as_ref()
+                .map(|(place, _)| self.place_unavailable_label(place, state).is_none())
+                .unwrap_or(false);
             let actual = self.check_expr(args[i], Some(expected), scopes, state);
             if let Some(actual) = &actual {
                 if actual != expected {
@@ -1944,11 +1960,44 @@ impl Checker {
                     },
                 }
             }
-        }
-        for (i, arg) in args.iter().enumerate() {
-            if sig.params[i].convention == ParamConvention::Take {
+            if convention == ParamConvention::Take {
                 if let Some((place, info)) = &places[i] {
-                    self.move_place(place, info.kind, expr_span(arg), state);
+                    let conflicts_later = (i + 1..args.len()).any(|k| {
+                        places[k].as_ref().is_some_and(|(pk, _)| {
+                            place.var == pk.var
+                                && (prefix_of(&place.path, &pk.path)
+                                    || prefix_of(&pk.path, &place.path))
+                        })
+                    });
+                    if conflicts_later {
+                        delayed_take_moves.push(i);
+                    } else {
+                        self.move_place(place, info.kind, expr_span(args[i]), state);
+                    }
+                }
+            }
+        }
+        for i in delayed_take_moves {
+            if let Some((place, info)) = &places[i] {
+                self.move_place(place, info.kind, expr_span(args[i]), state);
+            }
+        }
+        for i in 0..args.len() {
+            if conflicted.contains(&i) || !available_before[i] {
+                continue;
+            }
+            let convention = sig.params[i].convention;
+            if matches!(
+                convention,
+                ParamConvention::ReadOnly | ParamConvention::Inout
+            ) {
+                if let Some((place, _)) = &places[i] {
+                    if let Some(label) = self.place_unavailable_label(place, state) {
+                        self.push_error(
+                            expr_span(args[i]),
+                            format!("use of moved value '{}'", label),
+                        );
+                    }
                 }
             }
         }
@@ -3056,5 +3105,47 @@ mod tests {
                 "conflicting arguments for place 'x' in call to 'g'".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn cyclic_types_do_not_recurse_in_copyability() {
+        assert_eq!(
+            errs("struct A { A a; } A make() { return A { }; } int main() { return 0; }"),
+            vec![
+                "type 'A' has infinite size",
+                "missing field 'a' in struct 'A'"
+            ]
+        );
+        assert_eq!(
+            errs(
+                "enum List { Cons(int h, List tail), Nil } int f(List l) { List m = l; return 0; }"
+            ),
+            vec![
+                "type 'List' has infinite size",
+                "cannot move out of read-only parameter 'l'"
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_later_argument_moving_an_earlier_borrowed_place() {
+        assert_eq!(
+            errs("struct F { int id; } void drop(inout F f) {} int release(take F f) { return f.id; } void g(F a, int b) { print_int(a.id); } int main() { F f = { 1 }; g(f, release(f)); return 0; }"),
+            vec!["use of moved value 'f'"]
+        );
+        assert_eq!(
+            errs("struct F { int id; } void drop(inout F f) {} int release(take F f) { return f.id; } void g(inout F a, int b) {} int main() { F f = { 1 }; g(f, release(f)); return 0; }"),
+            vec!["use of moved value 'f'"]
+        );
+        ok("struct F { int id; } void drop(inout F f) {} void both(take F a, int b) {} int main() { F f = { 1 }; both(f, 2); return 0; }");
+    }
+
+    #[test]
+    fn rejects_field_assignment_when_rhs_moves_ancestor() {
+        assert_eq!(
+            errs("struct A { int x; } void drop(inout A a) {} struct B { A a; int tag; } void drop(inout B b) {} A steal(take B b) { return b.a; } int main() { B b = B { A { 1 }, 2 }; b.a = steal(b); return 0; }"),
+            vec!["use of moved value 'b'"]
+        );
+        ok("struct A { int x; } void drop(inout A a) {} struct B { A a; int tag; } void drop(inout B b) {} A make() { return A { 2 }; } int main() { B b = B { A { 1 }, 2 }; b.a = make(); return 0; }");
     }
 }

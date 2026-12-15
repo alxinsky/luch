@@ -28,6 +28,9 @@ enum Value {
         variant: String,
         payload: Vec<Option<Value>>,
     },
+    Moved {
+        name: String,
+    },
     Unit,
 }
 
@@ -183,6 +186,15 @@ struct Interpreter<'a> {
 
 impl<'a> Interpreter<'a> {
     fn is_copyable(&self, ty: &Type) -> bool {
+        let mut visiting = std::collections::HashSet::new();
+        self.is_copyable_inner(ty, &mut visiting)
+    }
+
+    fn is_copyable_inner(
+        &self,
+        ty: &Type,
+        visiting: &mut std::collections::HashSet<String>,
+    ) -> bool {
         match ty {
             Type::Int | Type::Bool | Type::String => true,
             Type::Void => false,
@@ -191,13 +203,27 @@ impl<'a> Interpreter<'a> {
                     return false;
                 }
                 if let Some(s) = self.structs.get(name.as_str()) {
-                    return s.fields.iter().all(|f| self.is_copyable(&f.ty));
+                    if !visiting.insert(name.clone()) {
+                        return false;
+                    }
+                    let ok = s
+                        .fields
+                        .iter()
+                        .all(|f| self.is_copyable_inner(&f.ty, visiting));
+                    visiting.remove(name);
+                    return ok;
                 }
                 if let Some(e) = self.enums.get(name.as_str()) {
-                    return e
-                        .variants
-                        .iter()
-                        .all(|v| v.fields.iter().all(|f| self.is_copyable(&f.ty)));
+                    if !visiting.insert(name.clone()) {
+                        return false;
+                    }
+                    let ok = e.variants.iter().all(|v| {
+                        v.fields
+                            .iter()
+                            .all(|f| self.is_copyable_inner(&f.ty, visiting))
+                    });
+                    visiting.remove(name);
+                    return ok;
                 }
                 false
             }
@@ -422,6 +448,85 @@ impl<'a> Interpreter<'a> {
             }
             _ => None,
         }
+    }
+
+    fn place_label(&self, place: &PlaceRef) -> String {
+        match place.path.last() {
+            Some(PlaceStep::Field(index)) => {
+                let mut parent = place.clone();
+                parent.path.pop();
+                if let Some(Value::Struct { fields, .. }) = self.get_at(&parent) {
+                    if let Some((name, _)) = fields.get(*index) {
+                        return name.clone();
+                    }
+                }
+                "field".to_string()
+            }
+            Some(PlaceStep::Payload(_)) => "payload".to_string(),
+            None => "value".to_string(),
+        }
+    }
+
+    fn ensure_place(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<Option<PlaceRef>, Diagnostic> {
+        if let Some(place) = self.place_of_expr(expr, expected, scopes) {
+            return Ok(Some(place));
+        }
+        match expr {
+            Expr::Field {
+                object,
+                field,
+                field_span,
+                ..
+            } => Ok(Some(self.ensure_field_place(
+                object,
+                field,
+                *field_span,
+                scopes,
+            )?)),
+            _ => Ok(None),
+        }
+    }
+
+    fn ensure_field_place(
+        &mut self,
+        object: &Expr,
+        field: &str,
+        field_span: Span,
+        scopes: &mut Vec<Scope>,
+    ) -> Result<PlaceRef, Diagnostic> {
+        let mut base = match self.ensure_place(object, None, scopes)? {
+            Some(place) => place,
+            None => {
+                let value = self.eval_expr(object, None, scopes)?;
+                self.alloc_temp(value)
+            }
+        };
+        let index = match self.get_at(&base) {
+            Some(Value::Struct { fields, .. }) => fields.iter().position(|(name, _)| name == field),
+            Some(Value::Moved { name }) => {
+                let name = name.clone();
+                return Err(runtime_error(
+                    field_span,
+                    &format!("use of moved value '{}'", name),
+                ));
+            }
+            None => {
+                let label = self.place_label(&base);
+                return Err(runtime_error(
+                    field_span,
+                    &format!("use of moved value '{}'", label),
+                ));
+            }
+            _ => None,
+        }
+        .ok_or_else(|| internal_error(field_span))?;
+        base.path.push(PlaceStep::Field(index));
+        Ok(base)
     }
 
     fn call_function(
@@ -789,7 +894,7 @@ impl<'a> Interpreter<'a> {
         expr: &Expr,
         scopes: &mut Vec<Scope>,
     ) -> Result<PlaceRef, Diagnostic> {
-        if let Some(place) = self.place_of_expr(expr, None, scopes) {
+        if let Some(place) = self.ensure_place(expr, None, scopes)? {
             if self.get_at(&place).is_none() {
                 return Err(internal_error(expr_span(expr)));
             }
@@ -924,9 +1029,12 @@ impl<'a> Interpreter<'a> {
                             mode: BindingMode::Owned,
                         });
                     } else {
-                        let value = payload[i]
-                            .clone()
-                            .ok_or_else(|| internal_error(pattern.span))?;
+                        let value = match payload[i].clone() {
+                            Some(value) => value,
+                            None => Value::Moved {
+                                name: binding.name.clone(),
+                            },
+                        };
                         let mode = if self.is_copyable(&field.ty) {
                             BindingMode::Owned
                         } else {
@@ -965,7 +1073,7 @@ impl<'a> Interpreter<'a> {
         expected: Option<&Type>,
         scopes: &mut Vec<Scope>,
     ) -> Result<Value, Diagnostic> {
-        if let Some(place) = self.place_of_expr(expr, expected, scopes) {
+        if let Some(place) = self.ensure_place(expr, expected, scopes)? {
             return self
                 .take_at(&place)
                 .ok_or_else(|| internal_error(expr_span(expr)));
@@ -1089,8 +1197,17 @@ impl<'a> Interpreter<'a> {
         let var = lookup_var_binding(scopes, name)
             .ok_or_else(|| runtime_error(span, &format!("undefined variable '{}'", name)))?;
         let place = Self::place_of_binding(&var.binding);
-        self.get_cloned_at(&place)
-            .ok_or_else(|| runtime_error(span, &format!("use of moved value '{}'", name)))
+        match self.get_cloned_at(&place) {
+            Some(Value::Moved { name }) => Err(runtime_error(
+                span,
+                &format!("use of moved value '{}'", name),
+            )),
+            Some(value) => Ok(value),
+            None => Err(runtime_error(
+                span,
+                &format!("use of moved value '{}'", name),
+            )),
+        }
     }
 
     fn eval_unary(
@@ -1225,30 +1342,17 @@ impl<'a> Interpreter<'a> {
                 return Err(internal_error(field_span));
             }
         }
-        if let Some(mut place) = self.place_of_expr(object, None, scopes) {
-            let index = match self
-                .get_at(&place)
-                .ok_or_else(|| internal_error(field_span))?
-            {
-                Value::Struct { fields, .. } => fields
-                    .iter()
-                    .position(|(name, _)| name == field)
-                    .ok_or_else(|| internal_error(field_span))?,
-                _ => return Err(internal_error(field_span)),
-            };
-            place.path.push(PlaceStep::Field(index));
-            return self
-                .get_cloned_at(&place)
-                .ok_or_else(|| internal_error(field_span));
-        }
-        let object_value = self.eval_expr(object, None, scopes)?;
-        match object_value {
-            Value::Struct { fields, .. } => fields
-                .into_iter()
-                .find(|(name, _)| name == field)
-                .and_then(|(_, value)| value)
-                .ok_or_else(|| internal_error(field_span)),
-            _ => Err(internal_error(field_span)),
+        let place = self.ensure_field_place(object, field, field_span, scopes)?;
+        match self.get_cloned_at(&place) {
+            Some(Value::Moved { name }) => Err(runtime_error(
+                field_span,
+                &format!("use of moved value '{}'", name),
+            )),
+            Some(value) => Ok(value),
+            None => Err(runtime_error(
+                field_span,
+                &format!("use of moved value '{}'", field),
+            )),
         }
     }
 
@@ -1389,7 +1493,7 @@ impl<'a> Interpreter<'a> {
         for (param, arg) in func.params.iter().zip(args.iter()) {
             match param.convention {
                 ParamConvention::ReadOnly => {
-                    if let Some(place) = self.place_of_expr(arg, Some(&param.ty), scopes) {
+                    if let Some(place) = self.ensure_place(arg, Some(&param.ty), scopes)? {
                         out.push(CallArg::BorrowRead(place));
                     } else {
                         let value = self.eval_expr(arg, Some(&param.ty), scopes)?;
@@ -1399,12 +1503,12 @@ impl<'a> Interpreter<'a> {
                 }
                 ParamConvention::Inout => {
                     let place = self
-                        .place_of_expr(arg, Some(&param.ty), scopes)
+                        .ensure_place(arg, Some(&param.ty), scopes)?
                         .ok_or_else(|| internal_error(expr_span(arg)))?;
                     out.push(CallArg::BorrowMut(place));
                 }
                 ParamConvention::Take => {
-                    if let Some(place) = self.place_of_expr(arg, Some(&param.ty), scopes) {
+                    if let Some(place) = self.ensure_place(arg, Some(&param.ty), scopes)? {
                         let value = self
                             .take_at(&place)
                             .ok_or_else(|| internal_error(expr_span(arg)))?;
@@ -1984,6 +2088,51 @@ mod tests {
                 "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } enum E { Hold(A f), Other(A g) } int main() { E e = Other(A { 2 }); if e is Hold(take f) { print_int(f.id); } return 0; }"
             ),
             "dropA2"
+        );
+    }
+
+    #[test]
+    fn temporary_fields_drop_remainder_and_custom_drop() {
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } struct P { A a; int tag; } P make() { return P { A { 1 }, 2 }; } int main() { print_int(make().tag); return 0; }"
+            ),
+            "2dropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } struct P { A a; int tag; } void drop(inout P p) { print_string(\"dropP\"); } P make() { return P { A { 1 }, 2 }; } int main() { print_int(make().tag); return 0; }"
+            ),
+            "2dropPdropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } struct P { A first; A second; int tag; } P make() { return P { A { 1 }, A { 2 }, 3 }; } int main() { A x = make().first; print_int(x.id); return 0; }"
+            ),
+            "dropA21dropA1"
+        );
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } struct P { A first; A second; int tag; } P make() { return P { A { 1 }, A { 2 }, 3 }; } void read(A a) { print_int(a.id); } int main() { read(make().first); return 0; }"
+            ),
+            "1dropA2dropA1"
+        );
+    }
+
+    #[test]
+    fn custom_drop_sees_partially_moved_values_without_internal_error() {
+        assert_eq!(
+            output(
+                "struct A { int id; } void drop(inout A a) { print_string(\"dropA\"); print_int(a.id); } enum E { Pair(A a, int tag), Empty } void drop(inout E e) { print_string(\"dropE\"); switch e { case Pair(a, tag): print_int(tag); case Empty: println(); } } int main() { E e = E.Pair(A { 1 }, 7); switch e { case Pair(take a, tag): print_int(tag); case Empty: return 0; } return 0; }"
+            ),
+            "7dropA1dropE7"
+        );
+        assert_eq!(
+            run_src(
+                "struct A { int id; } void drop(inout A a) {} struct Box { A f; int tag; } void drop(inout Box b) { print_int(b.f.id); } void consume(take A a) {} int main() { Box b = Box { A { 1 }, 2 }; consume(b.f); return 0; }"
+            )
+            .unwrap_err(),
+            "runtime error: use of moved value 'f'"
         );
     }
 }
