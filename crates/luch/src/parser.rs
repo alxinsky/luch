@@ -8,6 +8,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Diagnostic> {
         tokens,
         pos: 0,
         prev_end: 0,
+        allow_explicit_struct_literal: true,
     };
     let mut types = Vec::new();
     let mut functions = Vec::new();
@@ -25,6 +26,7 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     prev_end: usize,
+    allow_explicit_struct_literal: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -419,10 +421,29 @@ impl<'a> Parser<'a> {
 
     fn parse_if(&mut self) -> Result<IfStmt, Diagnostic> {
         let start = self.expect(TokenKind::KwIf, "'if'")?.span.start;
-        self.expect(TokenKind::LParen, "'('")?;
-        let cond = self.parse_expr()?;
-        self.expect(TokenKind::RParen, "')'")?;
-        let cond = IfCond::Expr(cond);
+        let cond = if self.check(TokenKind::LParen) {
+            self.advance();
+            let cond = self.parse_expr()?;
+            self.expect(TokenKind::RParen, "')'")?;
+            IfCond::Expr(cond)
+        } else {
+            let cond_start = self.at().span;
+            let expr = self.parse_expr()?;
+            if self.eat(TokenKind::KwIs) {
+                let pattern = self.parse_pattern()?;
+                let span = Span::new(cond_start.start, pattern.span.end);
+                IfCond::Is {
+                    expr,
+                    pattern,
+                    span,
+                }
+            } else {
+                return Err(Diagnostic::new(
+                    cond_start,
+                    format!("expected '(', found {}", describe(&self.at().kind)),
+                ));
+            }
+        };
         let then_block = self.parse_block()?;
         let mut end = then_block.span.end;
         let else_branch = if self.check(TokenKind::KwElse) {
@@ -448,8 +469,184 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_switch(&mut self) -> Result<Stmt, Diagnostic> {
-        let _ = self.expect(TokenKind::KwSwitch, "'switch'")?;
-        Err(self.here_error("switch is not implemented yet"))
+        let start = self.expect(TokenKind::KwSwitch, "'switch'")?.span.start;
+        let previous = self.allow_explicit_struct_literal;
+        self.allow_explicit_struct_literal = false;
+        let scrutinee = self.parse_expr();
+        self.allow_explicit_struct_literal = previous;
+        let scrutinee = scrutinee?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut arms = Vec::new();
+        while !self.check(TokenKind::RBrace) && !self.at_eof() {
+            if self.check(TokenKind::KwCase) {
+                let arm_start = self.advance().span.start;
+                let mut patterns = vec![self.parse_pattern()?];
+                while self.eat(TokenKind::Comma) {
+                    patterns.push(self.parse_pattern()?);
+                }
+                self.expect(TokenKind::Colon, "':'")?;
+                let mut body = Vec::new();
+                while !self.check(TokenKind::KwCase)
+                    && !self.check(TokenKind::KwDefault)
+                    && !self.check(TokenKind::RBrace)
+                    && !self.at_eof()
+                {
+                    body.push(self.parse_stmt()?);
+                }
+                arms.push(SwitchArm {
+                    patterns,
+                    is_default: false,
+                    body,
+                    span: Span::new(arm_start, self.prev_end),
+                });
+            } else if self.check(TokenKind::KwDefault) {
+                let arm_start = self.advance().span.start;
+                self.expect(TokenKind::Colon, "':'")?;
+                let mut body = Vec::new();
+                while !self.check(TokenKind::KwCase)
+                    && !self.check(TokenKind::KwDefault)
+                    && !self.check(TokenKind::RBrace)
+                    && !self.at_eof()
+                {
+                    body.push(self.parse_stmt()?);
+                }
+                arms.push(SwitchArm {
+                    patterns: Vec::new(),
+                    is_default: true,
+                    body,
+                    span: Span::new(arm_start, self.prev_end),
+                });
+            } else {
+                return Err(self.here_error("expected 'case' or 'default'"));
+            }
+        }
+        let end = self.expect(TokenKind::RBrace, "'}'")?.span.end;
+        Ok(Stmt::Switch {
+            scrutinee,
+            arms,
+            span: Span::new(start, end),
+        })
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        let start = self.at().span.start;
+        match self.at().kind.clone() {
+            TokenKind::Int(n) => {
+                let tok = self.advance();
+                Ok(Pattern {
+                    kind: PatternKind::Literal(Literal::Int(n)),
+                    span: tok.span,
+                })
+            }
+            TokenKind::Str(s) => {
+                let tok = self.advance();
+                Ok(Pattern {
+                    kind: PatternKind::Literal(Literal::Str(s)),
+                    span: tok.span,
+                })
+            }
+            TokenKind::KwTrue => {
+                let tok = self.advance();
+                Ok(Pattern {
+                    kind: PatternKind::Literal(Literal::Bool(true)),
+                    span: tok.span,
+                })
+            }
+            TokenKind::KwFalse => {
+                let tok = self.advance();
+                Ok(Pattern {
+                    kind: PatternKind::Literal(Literal::Bool(false)),
+                    span: tok.span,
+                })
+            }
+            TokenKind::Minus => {
+                self.advance();
+                match self.at().kind.clone() {
+                    TokenKind::Int(n) => {
+                        let tok = self.advance();
+                        let value = n.checked_neg().ok_or_else(|| {
+                            Diagnostic::new(
+                                Span::new(start, tok.span.end),
+                                "integer literal out of range",
+                            )
+                        })?;
+                        Ok(Pattern {
+                            kind: PatternKind::Literal(Literal::Int(value)),
+                            span: Span::new(start, tok.span.end),
+                        })
+                    }
+                    _ => Err(self.here_error(format!(
+                        "expected integer literal, found {}",
+                        describe(&self.at().kind)
+                    ))),
+                }
+            }
+            TokenKind::Ident(name) => {
+                let tok = self.advance();
+                if self.eat(TokenKind::Dot) {
+                    let (variant, vtok) = self.expect_ident("variant name")?;
+                    let bindings = if self.check(TokenKind::LParen) {
+                        self.parse_pattern_bindings()?
+                    } else {
+                        Vec::new()
+                    };
+                    let end = self.prev_end;
+                    Ok(Pattern {
+                        kind: PatternKind::Variant {
+                            enum_name: Some((name, tok.span)),
+                            variant,
+                            variant_span: vtok.span,
+                            bindings,
+                        },
+                        span: Span::new(start, end),
+                    })
+                } else if self.check(TokenKind::LParen) {
+                    let bindings = self.parse_pattern_bindings()?;
+                    let end = self.prev_end;
+                    Ok(Pattern {
+                        kind: PatternKind::Variant {
+                            enum_name: None,
+                            variant: name,
+                            variant_span: tok.span,
+                            bindings,
+                        },
+                        span: Span::new(start, end),
+                    })
+                } else {
+                    Ok(Pattern {
+                        kind: PatternKind::Name(name),
+                        span: tok.span,
+                    })
+                }
+            }
+            _ => Err(self.here_error(format!(
+                "expected pattern, found {}",
+                describe(&self.at().kind)
+            ))),
+        }
+    }
+
+    fn parse_pattern_bindings(&mut self) -> Result<Vec<PatternBinding>, Diagnostic> {
+        self.expect(TokenKind::LParen, "'('")?;
+        let mut bindings = Vec::new();
+        if !self.check(TokenKind::RParen) {
+            loop {
+                let (name, tok) = self.expect_ident("binding name")?;
+                bindings.push(PatternBinding {
+                    name,
+                    span: tok.span,
+                });
+                if self.eat(TokenKind::Comma) {
+                    if self.check(TokenKind::RParen) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "')'")?;
+        Ok(bindings)
     }
 
     fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
@@ -579,7 +776,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 let name_tok = self.advance();
-                if self.check(TokenKind::LBrace) {
+                if self.allow_explicit_struct_literal && self.check(TokenKind::LBrace) {
                     let fields = self.parse_struct_literal_fields()?;
                     let span = Span::new(start, self.prev_end);
                     Ok(Expr::StructLiteral {
@@ -1089,6 +1286,199 @@ mod tests {
             } => assert_eq!(name, "Empty"),
             other => panic!("expected ident, got {:?}", other),
         }
+    }
+
+    fn first_stmt(src: &str) -> Stmt {
+        let program = parse_src(src).unwrap();
+        program.functions[0].body.stmts[0].clone()
+    }
+
+    #[test]
+    fn parses_switch_arms_and_alternative_literals() {
+        let stmt = first_stmt(
+            "int f(int x) { switch x { case 0, 1, -1: print_int(x); case 2: return 0; default: println(); } return 0; }",
+        );
+        match stmt {
+            Stmt::Switch {
+                scrutinee, arms, ..
+            } => {
+                assert!(matches!(scrutinee, Expr::Ident(ref name, _) if name == "x"));
+                assert_eq!(arms.len(), 3);
+                let values: Vec<i64> = arms[0]
+                    .patterns
+                    .iter()
+                    .map(|p| match &p.kind {
+                        PatternKind::Literal(Literal::Int(n)) => *n,
+                        other => panic!("expected int literal, got {:?}", other),
+                    })
+                    .collect();
+                assert_eq!(values, vec![0, 1, -1]);
+                assert_eq!(arms[0].body.len(), 1);
+                assert_eq!(arms[0].patterns.len(), 3);
+                assert_eq!(arms[1].patterns.len(), 1);
+                assert!(!arms[1].is_default);
+                assert!(arms[2].is_default);
+                assert!(arms[2].patterns.is_empty());
+                assert_eq!(arms[2].body.len(), 1);
+            }
+            other => panic!("expected switch, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_enum_variant_patterns() {
+        let stmt = first_stmt(
+            "int f(Shape s) { switch s { case Circle(r): return r; case Rect(w, h): return w; case Empty: return 0; case Shape.Empty: return 0; } return 0; }",
+        );
+        match stmt {
+            Stmt::Switch { arms, .. } => {
+                assert_eq!(arms.len(), 4);
+                match &arms[0].patterns[0].kind {
+                    PatternKind::Variant {
+                        enum_name,
+                        variant,
+                        bindings,
+                        ..
+                    } => {
+                        assert!(enum_name.is_none());
+                        assert_eq!(variant, "Circle");
+                        assert_eq!(bindings.len(), 1);
+                        assert_eq!(bindings[0].name, "r");
+                    }
+                    other => panic!("expected variant pattern, got {:?}", other),
+                }
+                match &arms[1].patterns[0].kind {
+                    PatternKind::Variant {
+                        variant, bindings, ..
+                    } => {
+                        assert_eq!(variant, "Rect");
+                        let names: Vec<&str> = bindings.iter().map(|b| b.name.as_str()).collect();
+                        assert_eq!(names, vec!["w", "h"]);
+                    }
+                    other => panic!("expected variant pattern, got {:?}", other),
+                }
+                assert!(matches!(
+                    arms[2].patterns[0].kind,
+                    PatternKind::Name(ref name) if name == "Empty"
+                ));
+                match &arms[3].patterns[0].kind {
+                    PatternKind::Variant {
+                        enum_name,
+                        variant,
+                        bindings,
+                        ..
+                    } => {
+                        assert!(matches!(enum_name, Some((name, _)) if name == "Shape"));
+                        assert_eq!(variant, "Empty");
+                        assert!(bindings.is_empty());
+                    }
+                    other => panic!("expected qualified variant pattern, got {:?}", other),
+                }
+            }
+            other => panic!("expected switch, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_if_is_patterns_and_else_if_chain() {
+        let stmt = first_stmt(
+            "int f(int x) { if x is 5 { return 1; } else if x is 6 { return 2; } else { return 3; } }",
+        );
+        match stmt {
+            Stmt::If(outer) => {
+                match &outer.cond {
+                    IfCond::Is { pattern, .. } => {
+                        assert!(matches!(
+                            pattern.kind,
+                            PatternKind::Literal(Literal::Int(5))
+                        ));
+                    }
+                    other => panic!("expected is condition, got {:?}", other),
+                }
+                match outer.else_branch {
+                    Some(ElseBranch::ElseIf(inner)) => {
+                        match &inner.cond {
+                            IfCond::Is { pattern, .. } => {
+                                assert!(matches!(
+                                    pattern.kind,
+                                    PatternKind::Literal(Literal::Int(6))
+                                ));
+                            }
+                            other => panic!("expected inner is, got {:?}", other),
+                        }
+                        assert!(matches!(inner.else_branch, Some(ElseBranch::Else(_))));
+                    }
+                    other => panic!("expected else-if, got {:?}", other),
+                }
+            }
+            other => panic!("expected if, got {:?}", other),
+        }
+
+        let stmt = first_stmt("void f(Shape s) { if s is Circle(r) { print_int(r); } }");
+        match stmt {
+            Stmt::If(ifstmt) => match &ifstmt.cond {
+                IfCond::Is { pattern, .. } => match &pattern.kind {
+                    PatternKind::Variant {
+                        variant, bindings, ..
+                    } => {
+                        assert_eq!(variant, "Circle");
+                        assert_eq!(bindings[0].name, "r");
+                    }
+                    other => panic!("expected variant pattern, got {:?}", other),
+                },
+                other => panic!("expected is condition, got {:?}", other),
+            },
+            other => panic!("expected if, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn reports_pattern_and_switch_syntax_errors_with_spans() {
+        let src = "int f(int x) { switch x { case 1: return 0; case: return 1; } return 0; }";
+        let err = parse_src(src).unwrap_err();
+        let colon = src.rfind("case:").unwrap() + "case".len();
+        assert!(
+            err.message.contains("expected pattern"),
+            "message was {}",
+            err.message
+        );
+        assert_eq!(err.span.start, colon);
+
+        let src = "int f(Shape s) { switch s { case Circle(1): return 0; } return 0; }";
+        let err = parse_src(src).unwrap_err();
+        assert!(
+            err.message.contains("binding name"),
+            "message was {}",
+            err.message
+        );
+        assert_eq!(err.span.start, src.find("1): return").unwrap());
+
+        let src = "int f(int x) { if x is 0, 1 { return 0; } return 0; }";
+        let err = parse_src(src).unwrap_err();
+        assert!(
+            err.message.contains("expected '{'"),
+            "message was {}",
+            err.message
+        );
+        assert_eq!(err.span.start, src.find(", 1").unwrap());
+
+        let src = "int f(int x) { switch x { case 0 return 0; } return 0; }";
+        let err = parse_src(src).unwrap_err();
+        assert!(
+            err.message.contains("expected ':'"),
+            "message was {}",
+            err.message
+        );
+        assert_eq!(err.span.start, src.find("return 0; } return 0").unwrap());
+
+        let src = "int f(int x) { switch x { case 0: return 0;";
+        let err = parse_src(src).unwrap_err();
+        assert!(
+            err.message.contains("expected '}'"),
+            "message was {}",
+            err.message
+        );
+        assert_eq!(err.span, Span::new(src.len(), src.len()));
     }
 
     #[test]
