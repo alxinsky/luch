@@ -1317,6 +1317,7 @@ impl<'a> Interpreter<'a> {
                     .map_err(|_| internal_error(*span))?;
                 Ok(Flow::Normal)
             }
+            Stmt::Fail { span, .. } => Err(internal_error(*span)),
             Stmt::Return { value, .. } => match value {
                 Some(expr) => {
                     let ret = self.current_ret.clone();
@@ -1801,6 +1802,7 @@ impl<'a> Interpreter<'a> {
                 scopes,
             ),
             Expr::Call { name, args, span } => self.eval_call(name, args, *span, expected, scopes),
+            Expr::Try { span, .. } => Err(internal_error(*span)),
         }
     }
 
@@ -2900,7 +2902,8 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::Field { span, .. }
         | Expr::QualifiedCall { span, .. }
         | Expr::StructLiteral { span, .. }
-        | Expr::MethodCall { span, .. } => *span,
+        | Expr::MethodCall { span, .. }
+        | Expr::Try { span, .. } => *span,
     }
 }
 

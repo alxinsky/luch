@@ -1447,6 +1447,11 @@ impl Checker {
                 }
                 false
             }
+            Stmt::Fail { span, value } => {
+                let _ = value;
+                self.push_error(*span, "fail is not supported yet");
+                false
+            }
             Stmt::Return { value, span } => {
                 match value {
                     Some(expr) => {
@@ -2716,6 +2721,10 @@ impl Checker {
                 scopes,
                 state,
             ),
+            Expr::Try { span, .. } => {
+                self.push_error(*span, "try expressions are not supported yet");
+                None
+            }
             Expr::Call { name, args, span } => {
                 if let Some(exp) = expected {
                     if let Some((enum_name, _, info)) = self.enum_parts(exp) {
@@ -3859,7 +3868,8 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::Field { span, .. }
         | Expr::QualifiedCall { span, .. }
         | Expr::StructLiteral { span, .. }
-        | Expr::MethodCall { span, .. } => *span,
+        | Expr::MethodCall { span, .. }
+        | Expr::Try { span, .. } => *span,
     }
 }
 

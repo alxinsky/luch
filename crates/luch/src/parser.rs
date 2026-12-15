@@ -573,6 +573,16 @@ impl<'a> Parser<'a> {
             });
         }
 
+        if self.check(TokenKind::KwFail) {
+            let start = self.advance().span.start;
+            let value = self.parse_expr()?;
+            let semi = self.expect(TokenKind::Semicolon, "';'")?;
+            return Ok(Stmt::Fail {
+                value,
+                span: Span::new(start, semi.span.end),
+            });
+        }
+
         if self.check(TokenKind::KwIf) {
             let if_stmt = self.parse_if()?;
             return Ok(Stmt::If(if_stmt));
@@ -900,6 +910,30 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
         let start = self.at().span.start;
+        if self.check(TokenKind::KwTry) {
+            self.advance();
+            let expr = self.parse_unary()?;
+            let catch = if self.check(TokenKind::KwCatch) {
+                let catch_tok = self.advance();
+                let (binder, binder_tok) = self.expect_ident("catch binding name")?;
+                let body = self.parse_block()?;
+                let catch_span = Span::new(catch_tok.span.start, body.span.end);
+                Some(CatchClause {
+                    binder,
+                    binder_span: binder_tok.span,
+                    body,
+                    span: catch_span,
+                })
+            } else {
+                None
+            };
+            let span = Span::new(start, self.prev_end);
+            return Ok(Expr::Try {
+                expr: Box::new(expr),
+                catch,
+                span,
+            });
+        }
         if self.check(TokenKind::Minus) {
             self.advance();
             let expr = self.parse_unary()?;
@@ -1162,6 +1196,9 @@ fn describe(kind: &TokenKind) -> &'static str {
         TokenKind::KwElse => "'else'",
         TokenKind::KwWhile => "'while'",
         TokenKind::KwReturn => "'return'",
+        TokenKind::KwTry => "'try'",
+        TokenKind::KwCatch => "'catch'",
+        TokenKind::KwFail => "'fail'",
         TokenKind::KwTrue => "'true'",
         TokenKind::KwFalse => "'false'",
         TokenKind::KwInt => "'int'",
@@ -2039,6 +2076,153 @@ mod tests {
         assert!(err.message.contains("expected ';'"), "{}", err.message);
         let program = parse_src("int f(Self x) { return 0; }").unwrap();
         assert_eq!(program.functions[0].params[0].ty, Type::SelfType);
+    }
+
+    #[test]
+    fn parses_m4_try_catch_fail() {
+        let program = parse_src("int f() { int n = try parse_int(text); return n; }").unwrap();
+        match &program.functions[0].body.stmts[0] {
+            Stmt::Let { init, .. } => match init {
+                Expr::Try { expr, catch, span } => {
+                    assert!(
+                        matches!(expr.as_ref(), Expr::Call { name, .. } if name == "parse_int")
+                    );
+                    assert!(catch.is_none());
+                    let src = "int f() { int n = try parse_int(text); return n; }";
+                    assert_eq!(span.start, src.find("try").unwrap());
+                }
+                other => panic!("expected try init, got {:?}", other),
+            },
+            other => panic!("expected let, got {:?}", other),
+        }
+
+        let src = "int f() { int port = try parse_port(c) catch err { print_string(err); return 8080; }; return port; }";
+        let program = parse_src(src).unwrap();
+        match &program.functions[0].body.stmts[0] {
+            Stmt::Let {
+                init:
+                    Expr::Try {
+                        expr,
+                        catch: Some(catch),
+                        span,
+                    },
+                ..
+            } => {
+                assert!(matches!(expr.as_ref(), Expr::Call { name, .. } if name == "parse_port"));
+                assert_eq!(catch.binder, "err");
+                let binder_pos = src.find("err {").unwrap();
+                assert_eq!(catch.binder_span.start, binder_pos);
+                assert_eq!(catch.body.stmts.len(), 2);
+                assert!(matches!(catch.body.stmts[0], Stmt::Expr(Expr::Call { .. })));
+                assert!(matches!(
+                    catch.body.stmts[1],
+                    Stmt::Return { value: Some(_), .. }
+                ));
+                assert_eq!(span.start, src.find("try").unwrap());
+                assert_eq!(span.end, src.find("};").unwrap() + 1);
+            }
+            other => panic!("expected try/catch let, got {:?}", other),
+        }
+
+        let src = "Result<int, string> load(string p) { fail \"x\"; }";
+        let program = parse_src(src).unwrap();
+        match &program.functions[0].body.stmts[0] {
+            Stmt::Fail { value, span } => {
+                assert!(matches!(value, Expr::Str(s, _) if s == "x"));
+                assert_eq!(span.start, src.find("fail").unwrap());
+                assert_eq!(span.end, src.find("\"x\";").unwrap() + 4);
+            }
+            other => panic!("expected fail, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_m4_try_precedence_and_nesting() {
+        fn init_of(src: &str) -> Expr {
+            let program = parse_src(src).unwrap();
+            match &program.functions[0].body.stmts[0] {
+                Stmt::Let { init, .. } => init.clone(),
+                other => panic!("expected let, got {:?}", other),
+            }
+        }
+        match init_of("int f() { int x = 1 + try g(); return x; }") {
+            Expr::Binary {
+                op: BinaryOp::Add,
+                right,
+                ..
+            } => {
+                assert!(matches!(right.as_ref(), Expr::Try { .. }));
+            }
+            other => panic!("expected add, got {:?}", other),
+        }
+        match init_of("int f() { int x = try g() + 1; return x; }") {
+            Expr::Binary {
+                op: BinaryOp::Add,
+                left,
+                ..
+            } => {
+                assert!(matches!(left.as_ref(), Expr::Try { .. }));
+            }
+            other => panic!("expected add, got {:?}", other),
+        }
+        match init_of("int f() { int x = try g() catch e { return 0; } + 2; return x; }") {
+            Expr::Binary {
+                op: BinaryOp::Add,
+                left,
+                ..
+            } => {
+                assert!(matches!(left.as_ref(), Expr::Try { catch: Some(_), .. }));
+            }
+            other => panic!("expected add, got {:?}", other),
+        }
+        match init_of("int f() { int x = (try g()).y; return x; }") {
+            Expr::Field { object, .. } => {
+                assert!(matches!(object.as_ref(), Expr::Try { .. }));
+            }
+            other => panic!("expected field, got {:?}", other),
+        }
+        match init_of("int f() { int x = try g().y; return x; }") {
+            Expr::Try { expr, .. } => {
+                assert!(matches!(expr.as_ref(), Expr::Field { .. }));
+            }
+            other => panic!("expected try, got {:?}", other),
+        }
+        match init_of("int f() { int x = try try g(); return x; }") {
+            Expr::Try { expr, .. } => {
+                assert!(matches!(expr.as_ref(), Expr::Try { .. }));
+            }
+            other => panic!("expected nested try, got {:?}", other),
+        }
+        let program = parse_src("int f() { try g(); return 0; }").unwrap();
+        assert!(matches!(
+            &program.functions[0].body.stmts[0],
+            Stmt::Expr(Expr::Try { catch: None, .. })
+        ));
+    }
+
+    #[test]
+    fn reports_m4_syntax_errors() {
+        for (src, needle) in [
+            ("int f() { try }", "expected expression"),
+            (
+                "int f() { int x = try g() catch { return 0; }; return x; }",
+                "expected catch binding name",
+            ),
+            (
+                "int f() { int x = try g() catch e 1; return x; }",
+                "expected '{'",
+            ),
+            ("int f() { fail; }", "expected expression"),
+            ("int f() { fail 1 }", "expected ';'"),
+        ] {
+            let err = parse_src(src).unwrap_err();
+            assert!(
+                err.message.contains(needle),
+                "src {:?}: {}",
+                src,
+                err.message
+            );
+        }
     }
 
     #[test]
